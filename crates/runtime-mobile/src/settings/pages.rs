@@ -317,7 +317,11 @@ fn debug_section() -> Tree {
       switch_row(
          None,
          "Staff unlock",
-         Some("Grant the staff flag to unlock Discord experiments"),
+         Some(if cfg!(target_os = "ios") {
+            "Unlock Discord's staff settings and developer tools; relaunch Discord to apply"
+         } else {
+            "Grant the staff flag to unlock Discord experiments"
+         }),
          phoenix_runtime::staff_enabled(),
          Press::ToggleStaff,
          Press::ToggleStaff,
