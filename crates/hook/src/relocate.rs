@@ -157,22 +157,48 @@ pub fn trampoline(words: &[u32], pc: usize, to: usize) -> Result<Vec<u32>, Error
    Ok(code)
 }
 
-/// `str x30, [sp, #-16]!`.
-const SAVE_LR: u32 = 0xF81F_0FFE;
-/// `ldr x30, [sp], #16`.
-const LOAD_LR: u32 = 0xF841_07FE;
-/// `ret`.
-const RET: u32 = 0xD65F_03C0;
-/// `blr x16`.
-const CALL_X16: u32 = 0xD63F_0200;
+/// The registers a dispatch stub hands its handler, in stack order.
+///
+/// The handler may change any field, and the replayed prologue sees the
+/// change.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct Context {
+   /// The condition flags.
+   pub nzcv:     u64,
+   /// The site's link-time address.
+   pub site:     u64,
+   /// The link register.
+   pub lr:       u64,
+   /// Keeps `x` 16-byte aligned.
+   pub reserved: u64,
+   /// x0 through x17.
+   pub x:        [u64; 18],
+}
+
+/// `stp xN, xM, [sp, #-16]!`.
+fn stp_pre(n: u8, m: u8) -> u32 {
+   0xA980_0000 | (0x7E << 15) | (u32::from(m) << 10) | (31 << 5) | u32::from(n)
+}
+
+/// `ldp xN, xM, [sp], #16`.
+fn ldp_post(n: u8, m: u8) -> u32 {
+   0xA8C0_0000 | (2 << 15) | (u32::from(m) << 10) | (31 << 5) | u32::from(n)
+}
+
+/// `mrs x17, nzcv`.
+const MRS_NZCV: u32 = 0xD53B_4200 | 0x11;
+/// `msr nzcv, x17`.
+const MSR_NZCV: u32 = 0xD51B_4200 | 0x11;
+/// `mov x0, sp`.
+const MOV_X0_SP: u32 = 0x9100_03E0;
 
 /// The instructions a dispatch stub at `to` runs for `words` stolen from
 /// `pc`, taking the handler address from `slot`.
 ///
-/// The stub calls the handler with the function's argument registers and
-/// `x9` holding the address of the replay, which runs the stolen instructions
-/// and branches past them. A handler that returns has handled the call; one
-/// that runs the replay never returns.
+/// The stub saves the caller-saved registers, calls the handler with a
+/// [`Context`] of them, restores whatever the handler left, and replays the
+/// stolen instructions.
 pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>, Error> {
    if to & 3 != 0 {
       return Err(Error::Aligned { at: to });
@@ -184,15 +210,25 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
          what: "the window ends before it is fully stolen",
       });
    }
-   let page = adrp(16, slot, to + 4).ok_or(Error::Slot { at: to, slot })?;
-   let read = ldr(16, 16, slot & ADRP_MASK).ok_or(Error::Slot { at: to, slot })?;
-   let mut code = vec![SAVE_LR, page, read, 0, CALL_X16, LOAD_LR, RET];
-   let replay_at = to + code.len() * 4;
-   code[3] = adr(9, replay_at, to + 12).ok_or(Error::Branch {
-      at:     to + 12,
-      target: replay_at,
-   })?;
-   code.push(LOAD_LR);
+   let mut code = Vec::new();
+   for pair in 0..9 {
+      code.push(stp_pre(pair * 2, pair * 2 + 1));
+   }
+   code.push(stp_pre(30, 31)); // x30 and a pad
+   code.push(MRS_NZCV);
+   address(&mut code, 16, pc); // the site
+   code.push(stp_pre(17, 16)); // nzcv and the site
+   code.push(MOV_X0_SP);
+   let at = to + code.len() * 4;
+   code.push(adrp(16, slot, at).ok_or(Error::Slot { at: to, slot })?);
+   code.push(ldr(16, 16, slot & ADRP_MASK).ok_or(Error::Slot { at: to, slot })?);
+   code.push(0xD63F_0200); // blr x16
+   code.push(ldp_post(17, 16));
+   code.push(MSR_NZCV);
+   code.push(ldp_post(30, 31));
+   for pair in (0..9).rev() {
+      code.push(ldp_post(pair * 2, pair * 2 + 1));
+   }
    let mut ended = false;
    for (index, &word) in words.iter().enumerate() {
       let from = pc + index * 4;
@@ -221,18 +257,6 @@ fn adrp(rd: u8, target: usize, at: usize) -> Option<u32> {
    let immediate = i32::try_from(offset).ok()?.cast_unsigned() & 0x1F_FFFF;
    let (low, high) = (immediate & 3, immediate >> 2);
    Some(0x9000_0000 | u32::from(rd) | (low << 29) | (high << 5))
-}
-
-/// `adr xN, target` from `at`.
-fn adr(rd: u8, target: usize, at: usize) -> Option<u32> {
-   let offset = target.wrapping_sub(at).cast_signed();
-   let range = 1 << 20;
-   if !(-range..range).contains(&offset) {
-      return None;
-   }
-   let immediate = i32::try_from(offset).ok()?.cast_unsigned() & 0x1F_FFFF;
-   let (low, high) = (immediate & 3, immediate >> 2);
-   Some(0x1000_0000 | u32::from(rd) | (low << 29) | (high << 5))
 }
 
 /// `ldr xT, [xN, #offset]` with an unsigned scaled offset.
@@ -395,16 +419,19 @@ const fn signed(value: u32, bits: u32) -> isize {
 #[cfg(test)]
 mod tests {
    use super::{
-      CALL_X16,
+      Context,
       Fate,
-      LOAD_LR,
+      MOV_X0_SP,
+      MRS_NZCV,
+      MSR_NZCV,
       Reach,
-      SAVE_LR,
       branch,
       fate,
+      ldp_post,
       plan,
       relocate,
       signed,
+      stp_pre,
       stub,
       trampoline,
    };
@@ -541,24 +568,62 @@ mod tests {
    }
 
    #[test]
-   fn stub_dispatches_through_the_slot() {
-      let (pc, to, slot) = (0x1000, 0x8000, 0x59e_2258);
+   fn stub_hands_the_handler_a_context() {
+      let (pc, to, slot) = (0x047d_8aac, 0x30f0, 0x59e_2258);
       let code = stub(&[STP], pc, to, slot).unwrap();
-      assert_eq!(code[0], SAVE_LR);
-      assert_eq!(target_of(code[1], to + 4), slot & !0xFFF);
+      for pair in 0..9u8 {
+         assert_eq!(code[usize::from(pair)], stp_pre(pair * 2, pair * 2 + 1));
+      }
+      assert_eq!(code[9], stp_pre(30, 31));
+      assert_eq!(code[10], MRS_NZCV);
+      // movz/movk put the site in x16, which the next pair stores.
+      let store = code.iter().position(|&word| word == stp_pre(17, 16)).unwrap();
+      let site = code[11..store]
+         .iter()
+         .fold(0u64, |site, &word| {
+            let immediate = u64::from((word >> 5) & 0xFFFF);
+            let shift = u64::from((word >> 21) & 3) * 16;
+            if word & 0x7F80_0000 == 0x5280_0000 {
+               immediate << shift
+            } else {
+               site | (immediate << shift)
+            }
+         });
+      assert_eq!(site, u64::try_from(pc).unwrap());
+      assert_eq!(code[store + 1], MOV_X0_SP);
+      assert_eq!(target_of(code[store + 2], to + (store + 2) * 4), slot & !0xFFF);
       assert_eq!(
-         usize::try_from((code[2] >> 10) & 0xFFF).unwrap() * 8,
+         usize::try_from((code[store + 3] >> 10) & 0xFFF).unwrap() * 8,
          slot & 0xFFF
       );
-      match decode(code[3], to + 12) {
-         Insn::Adr { rd: 9, target } => assert_eq!(target, to + 28),
-         other => panic!("{other:?}"),
+      assert_eq!(code[store + 4], 0xD63F_0200); // blr x16
+      assert_eq!(code[store + 5], ldp_post(17, 16));
+      assert_eq!(code[store + 6], MSR_NZCV);
+      assert_eq!(code[store + 7], ldp_post(30, 31));
+      for pair in (0..9u8).rev() {
+         assert_eq!(
+            code[store + 8 + usize::from(8 - pair)],
+            ldp_post(pair * 2, pair * 2 + 1)
+         );
       }
-      assert_eq!(code[4], CALL_X16);
-      assert_eq!(code[5], LOAD_LR);
-      assert_eq!(code[6], RET);
-      assert_eq!(code[7], LOAD_LR);
-      assert_eq!(code[8], STP);
-      assert_eq!(target_of(code[9], to + 36), pc + 4);
+      let replay_at = store + 17;
+      assert_eq!(code[replay_at], STP);
+      assert_eq!(
+         target_of(code[replay_at + 1], to + (replay_at + 1) * 4),
+         pc + 4
+      );
+   }
+
+   #[test]
+   fn context_matches_the_stub_layout() {
+      use std::mem::{
+         offset_of,
+         size_of,
+      };
+      assert_eq!(offset_of!(Context, nzcv), 0);
+      assert_eq!(offset_of!(Context, site), 8);
+      assert_eq!(offset_of!(Context, lr), 16);
+      assert_eq!(offset_of!(Context, x), 32);
+      assert_eq!(size_of::<Context>(), 176);
    }
 }

@@ -350,15 +350,24 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
    Ok(())
 }
 
+/// Where a hook put its trampoline and the slot that holds its handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hook {
+   pub trampoline: usize,
+   pub slot:       usize,
+}
+
 /// Trampolines in the executable padding between an image's load commands
-/// and its first section.
+/// and its first section, and their handler slots in its free writable space.
 pub struct Pool {
-   at:  usize,
-   end: usize,
+   at:       usize,
+   end:      usize,
+   slot:     usize,
+   slot_end: usize,
 }
 
 impl Pool {
-   /// The padding of `data`, which must still be zero.
+   /// The padding and free writable space of `data`, which must still be zero.
    ///
    /// Create it after every load-command edit, since those grow into the
    /// padding from its start.
@@ -384,16 +393,30 @@ impl Pool {
             "the load-command padding is not empty".to_owned(),
          ));
       }
-      Ok(Self { at, end })
+      let (slot, slot_end) = file
+         .free()
+         .iter()
+         .find_map(|&(addr, len)| {
+            let slot = addr.next_multiple_of(8);
+            (slot - addr + 8 <= len).then_some((slot, addr + len))
+         })
+         .ok_or_else(|| Error::Host("no free writable space for a slot".to_owned()))?;
+      Ok(Self {
+         at,
+         end,
+         slot,
+         slot_end,
+      })
    }
 
-   /// Hooks the function starting at `site`: its entry branches here, and the
-   /// trampoline replays the stolen instruction and branches past it.
+   /// Hooks the function starting at `site`: its entry branches to a stub here,
+   /// which hands the handler in the slot a context of the entry registers and
+   /// replays the stolen instruction.
    ///
-   /// Returns the trampoline's address. Fails unless `site` starts a function,
-   /// so a locator miss never patches blindly.
-   pub fn hook(&mut self, data: &mut [u8], site: usize) -> Result<usize, Error> {
-      let (site_at, pool_at, trampoline, branch) = {
+   /// Fails unless `site` starts a function, so a locator miss never patches
+   /// blindly.
+   pub fn hook(&mut self, data: &mut [u8], site: usize) -> Result<Hook, Error> {
+      let (site_at, pool_at, stub, branch) = {
          let file = MachOFile::parse("PhoenixFatClient", data).map_err(Error::Elf)?;
          file
             .image
@@ -405,7 +428,7 @@ impl Pool {
             .image
             .read_u32(site)
             .ok_or_else(|| Error::Host(format!("{site:#x} is unmapped")))?;
-         let trampoline = relocate::trampoline(&[word], site, self.at)
+         let stub = relocate::stub(&[word], site, self.at, self.slot)
             .map_err(|err| Error::Host(err.to_string()))?;
          let branch = relocate::branch(site, self.at)
             .ok_or_else(|| Error::Host(format!("{site:#x} cannot reach {:#x}", self.at)))?;
@@ -415,30 +438,40 @@ impl Pool {
          let pool_at = file
             .file_offset(self.at)
             .ok_or_else(|| Error::Host(format!("{:#x} has no file backing", self.at)))?;
-         (site_at, pool_at, trampoline, branch)
+         (site_at, pool_at, stub, branch)
       };
-      let length = trampoline.len() * 4;
+      let length = stub.len() * 4;
       let end = self
          .at
          .checked_add(length)
-         .ok_or_else(|| Error::Host("the trampoline overflows".to_owned()))?;
+         .ok_or_else(|| Error::Host("the stub overflows".to_owned()))?;
       if end > self.end {
-         return Err(Error::Host(format!(
-            "no room for a {length}-byte trampoline"
-         )));
+         return Err(Error::Host(format!("no room for a {length}-byte stub")));
+      }
+      let slot_end = self
+         .slot
+         .checked_add(8)
+         .ok_or_else(|| Error::Host("the slot overflows".to_owned()))?;
+      if slot_end > self.slot_end {
+         return Err(Error::Host("no room for another slot".to_owned()));
       }
       data
          .get_mut(site_at..site_at + 4)
          .ok_or_else(|| Error::Host(format!("{site:#x} runs past the file")))?
          .copy_from_slice(&branch.to_le_bytes());
-      for (word, chunk) in trampoline
+      for (word, chunk) in stub
          .iter()
          .zip(data[pool_at..pool_at + length].as_chunks_mut::<4>().0)
       {
          chunk.copy_from_slice(&word.to_le_bytes());
       }
+      let hook = Hook {
+         trampoline: self.at,
+         slot:       self.slot,
+      };
       self.at = end;
-      Ok(self.at - length)
+      self.slot = slot_end;
+      Ok(hook)
    }
 }
 
@@ -494,13 +527,13 @@ mod tests {
       assert!(out.contains("UIDeviceFamily"));
    }
 
-   /// `PHOENIX_FAT_CLIENT=<path to PhoenixFatClient> cargo test -p patcher -- --ignored --nocapture`
+   /// `PHOENIX_FAT_CLIENT=<path to PhoenixFatClient> cargo test -p patcher -- --ignored`
    #[test]
    #[ignore = "needs a PhoenixFatClient binary"]
    fn hooks_the_bridge_dispatch() {
       let path = std::env::var("PHOENIX_FAT_CLIENT").unwrap();
       let mut data = std::fs::read(path).unwrap();
-      let (site, at, stolen, host_call) = {
+      let (site, stolen, host_call) = {
          let file = MachOFile::parse("PhoenixFatClient", &data).unwrap();
          let found = ios::bridge(&file.image).unwrap();
          let site = file.image.read_usize(found.vtable + found.dispatch).unwrap();
@@ -508,22 +541,17 @@ mod tests {
             .image
             .read_usize(found.host_vtable + ios::HOST_CALL)
             .unwrap();
-         (
-            site,
-            file.file_offset(site).unwrap(),
-            file.image.read_u32(site).unwrap(),
-            host_call,
-         )
+         (site, file.image.read_u32(site).unwrap(), host_call)
       };
       let mut pool = Pool::new(&data).unwrap();
-      let trampoline = pool.hook(&mut data, site).unwrap();
+      let hook = pool.hook(&mut data, site).unwrap();
       let patched = MachOFile::parse("PhoenixFatClient", &data).unwrap();
       assert_eq!(
          patched.image.read_u32(site).unwrap(),
-         relocate::branch(site, trampoline).unwrap()
+         relocate::branch(site, hook.trampoline).unwrap()
       );
-      let expected = relocate::trampoline(&[stolen], site, trampoline).unwrap();
-      let pool_at = patched.file_offset(trampoline).unwrap();
+      let expected = relocate::stub(&[stolen], site, hook.trampoline, hook.slot).unwrap();
+      let pool_at = patched.file_offset(hook.trampoline).unwrap();
       let wrote = (0..expected.len())
          .map(|index| {
             let from = pool_at + index * 4;
@@ -531,15 +559,16 @@ mod tests {
          })
          .collect::<Vec<_>>();
       assert_eq!(wrote, expected);
-      for (addr, text) in phoenix_hook::arm64::disasm(&data[at..at + 4], site, 1) {
-         println!("site       {addr:#x}  {text}");
-      }
-      let text = &data[pool_at..pool_at + expected.len() * 4];
-      for (addr, text) in phoenix_hook::arm64::disasm(text, trampoline, expected.len()) {
-         println!("trampoline {addr:#x}  {text}");
-      }
+      assert!(
+         patched
+            .image
+            .segments
+            .iter()
+            .any(|segment| segment.writable && segment.contains(hook.slot))
+      );
       let second = pool.hook(&mut data, host_call).unwrap();
-      assert!(second >= trampoline + expected.len() * 4);
+      assert!(second.trampoline >= hook.trampoline + expected.len() * 4);
+      assert_eq!(second.slot, hook.slot + 8);
       // A site that starts no function is refused, not patched.
       assert!(pool.hook(&mut data, site + 2).is_err());
    }
