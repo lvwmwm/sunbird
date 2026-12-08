@@ -224,7 +224,8 @@ const MOV_X0_SP: u32 = 0x9100_03E0;
 ///
 /// The stub saves the caller-saved registers, calls the handler with a
 /// [`Context`] of them, restores whatever the handler left, and replays the
-/// stolen instructions.
+/// stolen instructions. A slot that holds no handler falls through to the
+/// replay.
 pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>, Error> {
    if to & 3 != 0 {
       return Err(Error::Aligned { at: to });
@@ -248,6 +249,9 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
    let at = to + code.len() * 4;
    code.push(adrp(16, slot, at).ok_or(Error::Slot { at: to, slot })?);
    code.push(ldr(16, 16, slot & ADRP_MASK).ok_or(Error::Slot { at: to, slot })?);
+   // An unfilled slot, when the loader installed no handler, falls through
+   // to the replay.
+   code.push(0xB400_0050); // cbz x16, +8
    code.push(0xD63F_0200); // blr x16
    code.push(ldp_post(17, 16));
    code.push(MSR_NZCV);
@@ -644,17 +648,18 @@ mod tests {
          usize::try_from((code[store + 3] >> 10) & 0xFFF).unwrap() * 8,
          slot & 0xFFF
       );
-      assert_eq!(code[store + 4], 0xD63F_0200); // blr x16
-      assert_eq!(code[store + 5], ldp_post(17, 16));
-      assert_eq!(code[store + 6], MSR_NZCV);
-      assert_eq!(code[store + 7], ldp_post(30, 31));
+      assert_eq!(code[store + 4], 0xB400_0050); // cbz x16, +8
+      assert_eq!(code[store + 5], 0xD63F_0200); // blr x16
+      assert_eq!(code[store + 6], ldp_post(17, 16));
+      assert_eq!(code[store + 7], MSR_NZCV);
+      assert_eq!(code[store + 8], ldp_post(30, 31));
       for pair in (0..9u8).rev() {
          assert_eq!(
-            code[store + 8 + usize::from(8 - pair)],
+            code[store + 9 + usize::from(8 - pair)],
             ldp_post(pair * 2, pair * 2 + 1)
          );
       }
-      let replay_at = store + 17;
+      let replay_at = store + 18;
       assert_eq!(code[replay_at], STP);
       assert_eq!(
          target_of(code[replay_at + 1], to + (replay_at + 1) * 4),
