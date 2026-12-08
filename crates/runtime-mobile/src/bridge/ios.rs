@@ -103,7 +103,7 @@ pub fn start(image: &Image<'static>) {
 }
 
 /// Logs the first dispatch that passes the stub, to prove the chain.
-extern "C" fn observed(context: *mut Context) {
+extern "C" fn observed(context: *mut Context, _replay: usize) {
    static ONCE: AtomicBool = AtomicBool::new(false);
    if ONCE.swap(true, Ordering::Relaxed) {
       return;

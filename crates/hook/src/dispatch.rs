@@ -14,8 +14,8 @@ use crate::{
    },
 };
 
-/// A handler the stub calls with the entry registers.
-pub type Handler = extern "C" fn(*mut Context);
+/// A handler the stub calls with the entry registers and the replay address.
+pub type Handler = extern "C" fn(*mut Context, usize);
 
 /// The longest stub read to find its slot.
 const MAX_STUB: usize = 48;
@@ -105,7 +105,7 @@ mod tests {
       },
    };
 
-   extern "C" fn handler(_: *mut Context) {}
+   extern "C" fn handler(_: *mut Context, _: usize) {}
 
    #[test]
    fn installs_and_restores_a_handler() {
