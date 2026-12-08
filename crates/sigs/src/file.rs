@@ -239,6 +239,13 @@ impl<'a> ElfFile<'a> {
    }
 }
 
+/// A named range from an image's section table.
+pub struct Section {
+   pub addr: usize,
+   pub size: usize,
+   pub name: String,
+}
+
 /// A Mach-O image viewed at its link addresses with its chained fixups applied,
 /// for offline tools.
 pub struct MachOFile<'a> {
@@ -255,6 +262,8 @@ pub struct MachOFile<'a> {
    text_segment: (usize, usize, usize),
    /// File offset of the first section, the end of the header padding.
    payload:      usize,
+   /// Every named section, for classifying an address.
+   sections:     Vec<Section>,
 }
 
 impl MachOFile<'_> {
@@ -285,6 +294,12 @@ impl MachOFile<'_> {
    #[must_use]
    pub const fn payload_start(&self) -> usize {
       self.payload
+   }
+
+   /// Every named section, in load order.
+   #[must_use]
+   pub fn sections(&self) -> &[Section] {
+      &self.sections
    }
 }
 
@@ -349,6 +364,7 @@ impl<'a> MachOFile<'a> {
       let mut linkedit = None;
       let mut code = Vec::new();
       let mut free = Vec::new();
+      let mut named = Vec::new();
       for command in header.load_commands(endian, data, 0).map_err(parse)? {
          match command.map_err(parse)?.variant().map_err(parse)? {
             LoadCommandVariant::Segment64(segment, sections) => {
@@ -384,6 +400,11 @@ impl<'a> MachOFile<'a> {
                      if section.flags(endian).0 & instructions != 0 {
                         code.push((addr, start, length));
                      }
+                     named.push(Section {
+                        addr,
+                        size: length,
+                        name: String::from_utf8_lossy(section.name()).into_owned(),
+                     });
                      image.segments.push(Segment {
                         addr,
                         bytes: Cow::Borrowed(
@@ -413,6 +434,11 @@ impl<'a> MachOFile<'a> {
                      payload = payload.min(offset);
                   }
                   used = used.max(addr.checked_add(size).ok_or_else(truncated)?);
+                  named.push(Section {
+                     addr,
+                     size,
+                     name: String::from_utf8_lossy(section.name()).into_owned(),
+                  });
                }
                // `__DATA_CONST` is read-only once dyld applies its fixups.
                if initprot & macho::VM_PROT_WRITE.0 != 0
@@ -491,6 +517,7 @@ impl<'a> MachOFile<'a> {
          free,
          text_segment,
          payload,
+         sections: named,
       })
    }
 }

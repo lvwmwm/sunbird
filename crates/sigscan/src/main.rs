@@ -50,6 +50,7 @@ use phoenix_sigs::{
    file::{
       BinaryFile,
       Machine,
+      Section,
    },
    index::{
       Index,
@@ -127,7 +128,11 @@ fn main() -> misstep::Result<()> {
          Ok(())
       },
       Some("seams") if image.pointer_width == 8 => {
-         seams(image);
+         let sections = match &parsed {
+            BinaryFile::MachO(file) => file.sections(),
+            _ => &[],
+         };
+         seams(image, sections);
          Ok(())
       },
       Some("ops") => {
@@ -194,7 +199,7 @@ fn main() -> misstep::Result<()> {
 
 /// Counts the pointer slots in data that name code, the surface a runtime
 /// mirror can swap.
-fn seams(image: &Image<'_>) {
+fn seams(image: &Image<'_>, sections: &[Section]) {
    let slots = phoenix_hook::seams::slots(image);
    let starts = image
       .functions()
@@ -221,6 +226,21 @@ fn seams(image: &Image<'_>) {
       "  {writable} slots in writable segments, {} in read-only ones",
       slots.len() - writable
    );
+   let mut buckets = HashMap::<&str, (usize, usize)>::new();
+   for slot in &slots {
+      let name = sections
+         .iter()
+         .find(|section| (section.addr..section.addr + section.size).contains(&slot.at))
+         .map_or("no section", |section| section.name.as_str());
+      let bucket = buckets.entry(name).or_default();
+      bucket.0 += 1;
+      bucket.1 += usize::from(starts.contains(&slot.target));
+   }
+   let mut buckets = buckets.into_iter().collect::<Vec<_>>();
+   buckets.sort_unstable_by_key(|&(_, (count, _))| std::cmp::Reverse(count));
+   for (name, (count, starts)) in buckets {
+      println!("  {name:<24} {count:>7}  {starts:>7} to function starts");
+   }
 }
 
 /// What a one-instruction trampoline would steal from every function the
