@@ -36,6 +36,10 @@ use phoenix_hook::{
       Image,
    },
    pattern::Pattern,
+   relocate::{
+      self,
+      Reach,
+   },
    x86,
 };
 use phoenix_sigs::{
@@ -59,8 +63,13 @@ use phoenix_sigs::{
 
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
                      main.jsbundle> [check | strings <text> | refs <addr> [end] | dis <addr> \
-                     [count] | explain <addr> | ops <addr> [count] | source <path suffix>]";
+                     [count] | explain <addr> | ops <addr> [count] | relocate | source <path \
+                     suffix>]";
 
+#[expect(
+   clippy::too_many_lines,
+   reason = "one arm per command in the tool's dispatcher"
+)]
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
    let args = env::args().skip(1).collect::<Vec<String>>();
@@ -101,6 +110,10 @@ fn main() -> misstep::Result<()> {
          };
          let ix = Index::new(image, isa_of(image, parsed.machine()));
          check(image, &ix, family, parsed.machine(), macho)
+      },
+      Some("relocate") if tools.arm64 => {
+         sweep(image);
+         Ok(())
       },
       Some("ops") => {
          let ix = Index::new(image, isa_of(image, parsed.machine()));
@@ -161,6 +174,68 @@ fn main() -> misstep::Result<()> {
          Ok(())
       },
       Some(_) => Err(misstep::Report::msg(USAGE)),
+   }
+}
+
+/// What a one-instruction trampoline would steal from every function the
+/// image lists, and how far it would have to sit from the site.
+fn sweep(image: &Image<'_>) {
+   const VENEER: usize = 4;
+   let mut functions = 0usize;
+   let mut short = 0usize;
+   let mut unmapped = 0usize;
+   let mut reach = [0usize; 5];
+   let mut expands = 0usize;
+   let mut examples = Vec::new();
+   for &(start, end) in &image.functions() {
+      functions += 1;
+      if end - start < VENEER {
+         short += 1;
+         continue;
+      }
+      let Some(word) = image.read_u32(start) else {
+         unmapped += 1;
+         continue;
+      };
+      let steal = relocate::plan(&[word], start);
+      reach[match steal.reach {
+         Reach::None => 0,
+         Reach::Short => 1,
+         Reach::Cond => 2,
+         Reach::Branch => 3,
+         Reach::Adrp => 4,
+      }] += 1;
+      expands += usize::from(steal.expands);
+      if steal.expands && examples.len() < 5 {
+         let code = image.read(start, VENEER).unwrap_or_default();
+         let text = arm64::disasm(code, start, 1)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("; ");
+         examples.push(format!("{start:#x}: {text}"));
+      }
+   }
+   let percent = |count: usize| {
+      let denominator = functions.max(1);
+      let tenths = (count.saturating_mul(1000) + denominator / 2) / denominator;
+      format!("{}.{}%", tenths / 10, tenths % 10)
+   };
+   println!("{functions} functions");
+   println!("  shorter than {VENEER} bytes  {short} ({})", percent(short));
+   println!("  unmapped                {unmapped}");
+   for (count, name) in reach.iter().zip([
+      "no PC-relative",
+      "reach 32 KiB",
+      "reach 1 MiB",
+      "reach 128 MiB",
+      "reach 4 GiB",
+   ]) {
+      println!("  {name:<22}  {count} ({})", percent(*count));
+   }
+   println!("  needs expansion         {expands} ({})", percent(expands));
+   for example in examples {
+      println!("  {example}");
    }
 }
 

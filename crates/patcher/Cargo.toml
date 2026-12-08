@@ -14,6 +14,7 @@ libpokedex   = { default-features = false, version = "0.2" }
 memchr       = { workspace = true }
 misstep      = { workspace = true }
 object       = { workspace = true }
+phoenix-hook = { workspace = true }
 phoenix-sigs = { features = [ "file" ], workspace = true }
 phoenix-wire = { workspace = true }
 rsa          = { default-features = false, features = [ "encoding", "pkcs1v15", "std" ], version = "0.10" }

@@ -17,6 +17,7 @@ use std::{
 pub mod arm64;
 pub mod image;
 pub mod pattern;
+pub mod relocate;
 pub mod sorted;
 // macOS builds it on arm64 too, so sigscan reads x86 Desktop builds there and
 // the desktop runtime compiles; its locators are not run on arm64 code.

@@ -8,6 +8,7 @@ use std::{
    ops::Range,
 };
 
+use phoenix_hook::relocate;
 use phoenix_sigs::{
    PLUGIN_BUNDLE,
    file::MachOFile,
@@ -342,7 +343,103 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
          .ok_or_else(|| Error::Host(format!("{path}: {what} at {at:#x} runs past the file")))?
          .copy_from_slice(&code);
    }
+   // The loader initializes before its dependents, and the veneers branch
+   // through slots its constructor fills, so the framework must depend on it
+   // even though the executable already loads it.
+   load_weak(path, data, LOADER_PATH)?;
    Ok(())
+}
+
+/// Trampolines in the executable padding between an image's load commands
+/// and its first section.
+pub struct Pool {
+   at:  usize,
+   end: usize,
+}
+
+impl Pool {
+   /// The padding of `data`, which must still be zero.
+   ///
+   /// Create it after every load-command edit, since those grow into the
+   /// padding from its start.
+   pub fn new(data: &[u8]) -> Result<Self, Error> {
+      let file = MachOFile::parse("PhoenixFatClient", data).map_err(Error::Elf)?;
+      let size = data
+         .get(20..24)
+         .and_then(|word| <[u8; 4]>::try_from(word).ok())
+         .map(u32::from_le_bytes)
+         .ok_or_else(|| Error::Host("the Mach-O header is truncated".to_owned()))?;
+      let at = 32usize
+         .checked_add(usize::try_from(size).map_err(|_| {
+            Error::Host("the load commands are too large".to_owned())
+         })?)
+         .ok_or_else(|| Error::Host("the load commands are too large".to_owned()))?
+         .next_multiple_of(4);
+      let end = file.payload_start();
+      let padding = data
+         .get(at..end)
+         .ok_or_else(|| Error::Host(format!("no padding between {at:#x} and {end:#x}")))?;
+      if padding.iter().any(|&byte| byte != 0) {
+         return Err(Error::Host(
+            "the load-command padding is not empty".to_owned(),
+         ));
+      }
+      Ok(Self { at, end })
+   }
+
+   /// Hooks the function starting at `site`: its entry branches here, and the
+   /// trampoline replays the stolen instruction and branches past it.
+   ///
+   /// Returns the trampoline's address. Fails unless `site` starts a function,
+   /// so a locator miss never patches blindly.
+   pub fn hook(&mut self, data: &mut [u8], site: usize) -> Result<usize, Error> {
+      let (site_at, pool_at, trampoline, branch) = {
+         let file = MachOFile::parse("PhoenixFatClient", data).map_err(Error::Elf)?;
+         file
+            .image
+            .functions()
+            .into_iter()
+            .find(|&(start, _)| start == site)
+            .ok_or_else(|| Error::Host(format!("{site:#x} starts no function")))?;
+         let word = file
+            .image
+            .read_u32(site)
+            .ok_or_else(|| Error::Host(format!("{site:#x} is unmapped")))?;
+         let trampoline = relocate::trampoline(&[word], site, self.at)
+            .map_err(|err| Error::Host(err.to_string()))?;
+         let branch = relocate::branch(site, self.at)
+            .ok_or_else(|| Error::Host(format!("{site:#x} cannot reach {:#x}", self.at)))?;
+         let site_at = file
+            .file_offset(site)
+            .ok_or_else(|| Error::Host(format!("{site:#x} has no file backing")))?;
+         let pool_at = file
+            .file_offset(self.at)
+            .ok_or_else(|| Error::Host(format!("{:#x} has no file backing", self.at)))?;
+         (site_at, pool_at, trampoline, branch)
+      };
+      let length = trampoline.len() * 4;
+      let end = self
+         .at
+         .checked_add(length)
+         .ok_or_else(|| Error::Host("the trampoline overflows".to_owned()))?;
+      if end > self.end {
+         return Err(Error::Host(format!(
+            "no room for a {length}-byte trampoline"
+         )));
+      }
+      data
+         .get_mut(site_at..site_at + 4)
+         .ok_or_else(|| Error::Host(format!("{site:#x} runs past the file")))?
+         .copy_from_slice(&branch.to_le_bytes());
+      for (word, chunk) in trampoline
+         .iter()
+         .zip(data[pool_at..pool_at + length].as_chunks_mut::<4>().0)
+      {
+         chunk.copy_from_slice(&word.to_le_bytes());
+      }
+      self.at = end;
+      Ok(self.at - length)
+   }
 }
 
 /// Removes `UISupportedDevices` from an XML `Info.plist` so thinned iPad IPAs
@@ -395,5 +492,78 @@ mod tests {
       assert!(!out.contains("UISupportedDevices"));
       assert!(!out.contains("iPad14,1"));
       assert!(out.contains("UIDeviceFamily"));
+   }
+
+   /// `PHOENIX_FAT_CLIENT=<path to PhoenixFatClient> cargo test -p patcher -- --ignored --nocapture`
+   #[test]
+   #[ignore = "needs a PhoenixFatClient binary"]
+   fn hooks_the_bridge_dispatch() {
+      let path = std::env::var("PHOENIX_FAT_CLIENT").unwrap();
+      let mut data = std::fs::read(path).unwrap();
+      let (site, at, stolen, host_call) = {
+         let file = MachOFile::parse("PhoenixFatClient", &data).unwrap();
+         let found = ios::bridge(&file.image).unwrap();
+         let site = file.image.read_usize(found.vtable + found.dispatch).unwrap();
+         let host_call = file
+            .image
+            .read_usize(found.host_vtable + ios::HOST_CALL)
+            .unwrap();
+         (
+            site,
+            file.file_offset(site).unwrap(),
+            file.image.read_u32(site).unwrap(),
+            host_call,
+         )
+      };
+      let mut pool = Pool::new(&data).unwrap();
+      let trampoline = pool.hook(&mut data, site).unwrap();
+      let patched = MachOFile::parse("PhoenixFatClient", &data).unwrap();
+      assert_eq!(
+         patched.image.read_u32(site).unwrap(),
+         relocate::branch(site, trampoline).unwrap()
+      );
+      let expected = relocate::trampoline(&[stolen], site, trampoline).unwrap();
+      let pool_at = patched.file_offset(trampoline).unwrap();
+      let wrote = (0..expected.len())
+         .map(|index| {
+            let from = pool_at + index * 4;
+            u32::from_le_bytes(data[from..from + 4].try_into().unwrap())
+         })
+         .collect::<Vec<_>>();
+      assert_eq!(wrote, expected);
+      for (addr, text) in phoenix_hook::arm64::disasm(&data[at..at + 4], site, 1) {
+         println!("site       {addr:#x}  {text}");
+      }
+      let text = &data[pool_at..pool_at + expected.len() * 4];
+      for (addr, text) in phoenix_hook::arm64::disasm(text, trampoline, expected.len()) {
+         println!("trampoline {addr:#x}  {text}");
+      }
+      let second = pool.hook(&mut data, host_call).unwrap();
+      assert!(second >= trampoline + expected.len() * 4);
+      // A site that starts no function is refused, not patched.
+      assert!(pool.hook(&mut data, site + 2).is_err());
+   }
+
+   /// `PHOENIX_FAT_CLIENT=<path to PhoenixFatClient> cargo test -p patcher -- --ignored`
+   #[test]
+   #[ignore = "needs a PhoenixFatClient binary"]
+   fn loads_the_loader_from_the_framework() {
+      let path = std::env::var("PHOENIX_FAT_CLIENT").unwrap();
+      let mut data = std::fs::read(path).unwrap();
+      let count = |data: &[u8]| u32::from_le_bytes(data[16..20].try_into().unwrap());
+      let size = |data: &[u8]| u32::from_le_bytes(data[20..24].try_into().unwrap());
+      let (before_count, before_size) = (count(&data), size(&data));
+      load_weak("PhoenixFatClient", &mut data, LOADER_PATH).unwrap();
+      assert_eq!(count(&data), before_count + 1);
+      assert!(size(&data) > before_size);
+      let commands = &data[..32 + size(&data) as usize];
+      assert!(
+         commands
+            .windows(LOADER_PATH.len())
+            .any(|window| window == LOADER_PATH.as_bytes())
+      );
+      // Already loaded: a second pass changes nothing.
+      load_weak("PhoenixFatClient", &mut data, LOADER_PATH).unwrap();
+      assert_eq!(count(&data), before_count + 1);
    }
 }

@@ -1,0 +1,564 @@
+//! Replaying a function's first instructions from a trampoline.
+//!
+//! An inline hook replaces the instruction at a function's entry with a
+//! branch to a trampoline elsewhere, which runs the stolen instruction and
+//! then jumps back past it. Some stolen instructions are PC-relative and mean
+//! something different from another address, so [`plan`] says how far a
+//! trampoline may be, [`relocate`] re-encodes one for its new address, and
+//! [`trampoline`] lays out the replay. [`fate`] classifies an instruction
+//! alone, which is what a sweep over a whole binary needs.
+
+use crate::arm64::{
+   self,
+   Insn,
+};
+
+/// The 4 KiB page `adrp` addresses, unrelated to the runtime page size.
+const ADRP_MASK: usize = 0xFFF;
+
+/// How far a re-encoded instruction can be moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+   /// Nothing is PC-relative.
+   None,
+   /// ±32 KiB, the 14-bit offset of `tbz` and `tbnz`.
+   Short,
+   /// ±1 MiB: `b.cond` and `cbz` (19-bit), and `adr` and literal loads
+   /// (21- and 19-bit byte offsets).
+   Cond,
+   /// ±128 MiB, the 26-bit offset of `b` and `bl`.
+   Branch,
+   /// ±4 GiB, the 21-bit page offset of `adrp`.
+   Adrp,
+}
+
+/// What one instruction needs to run from a different address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+   /// Runs unchanged.
+   Copy,
+   /// PC-relative and re-encodable in place within [`Reach`].
+   Moved(Reach),
+   /// PC-relative with a range too tight to count on, so it needs an
+   /// expanded sequence: `adr` and literal loads, both ±1 MiB.
+   Expands,
+   /// Leaves the function after being re-encoded. Nothing after it runs.
+   Tail,
+   /// Leaves the function unchanged. Nothing after it runs.
+   Ends,
+}
+
+/// The stolen prologue of a function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Steal {
+   /// Instructions to replace at the site.
+   pub len:     usize,
+   /// Farthest the trampoline may be for every re-encoded instruction, or
+   /// [`Reach::None`] when nothing is PC-relative.
+   pub reach:   Reach,
+   /// Whether some instruction needs an expanded sequence at a distance.
+   pub expands: bool,
+}
+
+/// What `word` at `pc` needs to run elsewhere.
+#[must_use]
+pub fn fate(word: u32, pc: usize) -> Fate {
+   match arm64::decode(word, pc) {
+      Insn::Adrp { .. } => Fate::Moved(Reach::Adrp),
+      Insn::Adr { .. } => Fate::Expands,
+      Insn::B { .. } => Fate::Tail,
+      Insn::Bl { .. } => Fate::Moved(Reach::Branch),
+      Insn::BCond { .. } | Insn::Cbz { .. } => Fate::Moved(Reach::Cond),
+      Insn::Tbz { .. } => Fate::Moved(Reach::Short),
+      Insn::Ret | Insn::Br { .. } => Fate::Ends,
+      Insn::Other(_) if is_literal(word) => Fate::Expands,
+      _ => Fate::Copy,
+   }
+}
+
+/// Plans stealing the instructions `words` at `pc` for a trampoline.
+#[must_use]
+pub fn plan(words: &[u32], pc: usize) -> Steal {
+   let mut steal = Steal {
+      len:     0,
+      reach:   Reach::None,
+      expands: false,
+   };
+   for (index, &word) in words.iter().enumerate() {
+      steal.len = index + 1;
+      match fate(word, pc + index * 4) {
+         Fate::Copy => {},
+         Fate::Moved(reach) => steal.reach = steal.reach.max(reach),
+         Fate::Expands => {
+            steal.expands = true;
+            steal.reach = steal.reach.max(Reach::Cond);
+         },
+         Fate::Tail => {
+            steal.reach = steal.reach.max(Reach::Branch);
+            break;
+         },
+         Fate::Ends => break,
+      }
+   }
+   steal
+}
+
+/// The direct branch from `at` to `target`, or `None` when out of reach.
+#[must_use]
+pub fn branch(at: usize, target: usize) -> Option<u32> {
+   let offset = target.wrapping_sub(at).cast_signed();
+   let range = 1 << 27;
+   if !(-range..range).contains(&offset) {
+      return None;
+   }
+   let value = u32::try_from((offset >> 2).cast_unsigned() & 0x3FF_FFFF).ok()?;
+   Some(0x1400_0000 | value)
+}
+
+/// Why a prologue cannot be hooked.
+#[derive(Debug, flub::Error)]
+pub enum Error {
+   #[error("{at:#x}: {what} cannot be replayed")]
+   Replay { at: usize, what: &'static str },
+   #[error("{at:#x}: the branch to {target:#x} is out of reach")]
+   Branch { at: usize, target: usize },
+   #[error("{at:#x}: the trampoline is not instruction-aligned")]
+   Aligned { at: usize },
+   #[error("{at:#x}: the stub cannot load slot {slot:#x}")]
+   Slot { at: usize, slot: usize },
+}
+
+/// The instructions a trampoline at `to` runs for `words` stolen from `pc`:
+/// replay the stolen instructions, then branch back past them.
+pub fn trampoline(words: &[u32], pc: usize, to: usize) -> Result<Vec<u32>, Error> {
+   if to & 3 != 0 {
+      return Err(Error::Aligned { at: to });
+   }
+   let steal = plan(words, pc);
+   if steal.len < words.len() {
+      return Err(Error::Replay {
+         at:   pc + steal.len * 4,
+         what: "the window ends before it is fully stolen",
+      });
+   }
+   let mut code = Vec::new();
+   let mut ended = false;
+   for (index, &word) in words.iter().enumerate() {
+      let from = pc + index * 4;
+      let at = to + code.len() * 4;
+      ended = matches!(fate(word, from), Fate::Tail | Fate::Ends);
+      replay(&mut code, word, from, at)?;
+   }
+   if !ended {
+      let at = to + code.len() * 4;
+      let target = pc + words.len() * 4;
+      jump(&mut code, target, at).map_err(|()| Error::Branch { at, target })?;
+   }
+   Ok(code)
+}
+
+/// `str x30, [sp, #-16]!`.
+const SAVE_LR: u32 = 0xF81F_0FFE;
+/// `ldr x30, [sp], #16`.
+const LOAD_LR: u32 = 0xF841_07FE;
+/// `ret`.
+const RET: u32 = 0xD65F_03C0;
+/// `blr x16`.
+const CALL_X16: u32 = 0xD63F_0200;
+
+/// The instructions a dispatch stub at `to` runs for `words` stolen from
+/// `pc`, taking the handler address from `slot`.
+///
+/// The stub calls the handler with the function's argument registers and
+/// `x9` holding the address of the replay, which runs the stolen instructions
+/// and branches past them. A handler that returns has handled the call; one
+/// that runs the replay never returns.
+pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>, Error> {
+   if to & 3 != 0 {
+      return Err(Error::Aligned { at: to });
+   }
+   let steal = plan(words, pc);
+   if steal.len < words.len() {
+      return Err(Error::Replay {
+         at:   pc + steal.len * 4,
+         what: "the window ends before it is fully stolen",
+      });
+   }
+   let page = adrp(16, slot, to + 4).ok_or(Error::Slot { at: to, slot })?;
+   let read = ldr(16, 16, slot & ADRP_MASK).ok_or(Error::Slot { at: to, slot })?;
+   let mut code = vec![SAVE_LR, page, read, 0, CALL_X16, LOAD_LR, RET];
+   let replay_at = to + code.len() * 4;
+   code[3] = adr(9, replay_at, to + 12).ok_or(Error::Branch {
+      at:     to + 12,
+      target: replay_at,
+   })?;
+   code.push(LOAD_LR);
+   let mut ended = false;
+   for (index, &word) in words.iter().enumerate() {
+      let from = pc + index * 4;
+      let at = to + code.len() * 4;
+      ended = matches!(fate(word, from), Fate::Tail | Fate::Ends);
+      replay(&mut code, word, from, at)?;
+   }
+   if !ended {
+      let at = to + code.len() * 4;
+      let target = pc + words.len() * 4;
+      jump(&mut code, target, at).map_err(|()| Error::Branch { at, target })?;
+   }
+   Ok(code)
+}
+
+/// `adrp xN` reaching `target`'s page from `at`.
+fn adrp(rd: u8, target: usize, at: usize) -> Option<u32> {
+   let offset = (target & !ADRP_MASK)
+      .wrapping_sub(at & !ADRP_MASK)
+      .cast_signed()
+      >> 12;
+   let range = 1 << 20;
+   if !(-range..range).contains(&offset) {
+      return None;
+   }
+   let immediate = i32::try_from(offset).ok()?.cast_unsigned() & 0x1F_FFFF;
+   let (low, high) = (immediate & 3, immediate >> 2);
+   Some(0x9000_0000 | u32::from(rd) | (low << 29) | (high << 5))
+}
+
+/// `adr xN, target` from `at`.
+fn adr(rd: u8, target: usize, at: usize) -> Option<u32> {
+   let offset = target.wrapping_sub(at).cast_signed();
+   let range = 1 << 20;
+   if !(-range..range).contains(&offset) {
+      return None;
+   }
+   let immediate = i32::try_from(offset).ok()?.cast_unsigned() & 0x1F_FFFF;
+   let (low, high) = (immediate & 3, immediate >> 2);
+   Some(0x1000_0000 | u32::from(rd) | (low << 29) | (high << 5))
+}
+
+/// `ldr xT, [xN, #offset]` with an unsigned scaled offset.
+fn ldr(rt: u8, rn: u8, offset: usize) -> Option<u32> {
+   if offset & 7 != 0 {
+      return None;
+   }
+   let scaled = u32::try_from(offset / 8).ok()?;
+   (scaled < 1 << 12).then(|| 0xF940_0000 | (scaled << 10) | (u32::from(rn) << 5) | u32::from(rt))
+}
+
+/// Appends the replay of `word`, which ran at `from`, for `at`.
+fn replay(code: &mut Vec<u32>, word: u32, from: usize, at: usize) -> Result<(), Error> {
+   let blocked = |what| Error::Replay { at: from, what };
+   match fate(word, from) {
+      Fate::Copy | Fate::Ends => code.push(word),
+      Fate::Tail => {
+         let Insn::B { target } = arm64::decode(word, from) else {
+            return Err(blocked("tail branch"));
+         };
+         jump(code, target, at).map_err(|()| blocked("tail branch"))?;
+      },
+      Fate::Moved(_) | Fate::Expands => {
+         if let Some(moved) = relocate(word, from, at) {
+            code.push(moved);
+         } else {
+            expand(code, word, from, at)?;
+         }
+      },
+   }
+   Ok(())
+}
+
+/// Appends an expanded sequence for `word`, which ran at `from`, at `at`.
+fn expand(code: &mut Vec<u32>, word: u32, from: usize, at: usize) -> Result<(), Error> {
+   let blocked = |what| Error::Replay { at: from, what };
+   match arm64::decode(word, from) {
+      Insn::BCond { target, .. } => {
+         conditional(code, word, target, at, |word, skip| {
+            ((word ^ 1) & 0xFF00_000F) | (skip << 5)
+         })?;
+      },
+      Insn::Cbz { target, .. } => {
+         conditional(code, word, target, at, |word, skip| {
+            ((word ^ (1 << 24)) & 0xFF00_001F) | (skip << 5)
+         })?;
+      },
+      Insn::Tbz { target, .. } => {
+         conditional(code, word, target, at, |word, skip| {
+            ((word ^ (1 << 24)) & 0xFFF8_001F) | (skip << 5)
+         })?;
+      },
+      Insn::Adr { rd, target } => address(code, rd, target),
+      _ => return Err(blocked("PC-relative instruction")),
+   }
+   Ok(())
+}
+
+/// Appends an inverted conditional branch over a branch to `target`, which
+/// sits at `at + 4`.
+fn conditional(
+   code: &mut Vec<u32>,
+   word: u32,
+   target: usize,
+   at: usize,
+   invert: impl Fn(u32, u32) -> u32,
+) -> Result<(), Error> {
+   let mut inner = Vec::new();
+   jump(&mut inner, target, at + 4).map_err(|()| Error::Branch { at, target })?;
+   let skip = u32::try_from(inner.len()).map_err(|_| Error::Branch { at, target })? + 1;
+   code.push(invert(word, skip));
+   code.extend(inner);
+   Ok(())
+}
+
+/// Appends a single direct branch to `target` from `at`, if it reaches.
+fn jump(code: &mut Vec<u32>, target: usize, at: usize) -> Result<(), ()> {
+   code.push(branch(at, target).ok_or(())?);
+   Ok(())
+}
+
+/// Appends the `movz`/`movk` sequence that puts `value` in `rd`.
+fn address(code: &mut Vec<u32>, rd: u8, value: usize) {
+   if rd == 31 {
+      return;
+   }
+   let value = value as u64;
+   let shifts = [0u32, 16, 32, 48];
+   let used = shifts
+      .iter()
+      .rposition(|&shift| (value >> shift) & 0xFFFF != 0)
+      .unwrap_or(0);
+   for &shift in &shifts[..=used] {
+      let immediate = u16::try_from((value >> shift) & 0xFFFF).unwrap_or(0);
+      let opcode = if shift == 0 { 0xD280_0000 } else { 0xF280_0000 };
+      code.push(opcode | ((shift / 16) << 21) | (u32::from(immediate) << 5) | u32::from(rd));
+   }
+}
+
+/// Re-encodes `word`, which runs at `from`, to run at `to` and mean the same,
+/// or `None` when its PC-relative field cannot reach.
+#[must_use]
+pub fn relocate(word: u32, from: usize, to: usize) -> Option<u32> {
+   match arm64::decode(word, from) {
+      Insn::Adrp { page, .. } => move_adr(word, page, to & !ADRP_MASK, 12),
+      Insn::Adr { target, .. } => move_adr(word, target, to, 0),
+      Insn::B { target } | Insn::Bl { target } => move_branch(word, target, to, 26, 0),
+      Insn::BCond { target, .. } | Insn::Cbz { target, .. } => move_branch(word, target, to, 19, 5),
+      Insn::Tbz { target, .. } => move_branch(word, target, to, 14, 5),
+      Insn::Other(_) if is_literal(word) => {
+         let target = from.wrapping_add_signed(signed((word >> 5) & 0x7FFFF, 19) << 2);
+         move_branch(word, target, to, 19, 5)
+      },
+      _ => Some(word),
+   }
+}
+
+/// Whether `word` is a literal load or prefetch, whose address is PC-relative.
+const fn is_literal(word: u32) -> bool {
+   word & 0x3B00_0000 == 0x1800_0000 || word & 0xFF00_0000 == 0xD800_0000
+}
+
+/// `word` as an `adr`/`adrp`, its 21-bit immediate set so it reaches `target`
+/// from `to`, with the immediate scaled by `scale`.
+fn move_adr(word: u32, target: usize, to: usize, scale: u32) -> Option<u32> {
+   let offset = target.wrapping_sub(to).cast_signed();
+   let value = offset >> scale;
+   let range = 1 << 20;
+   if !(-range..range).contains(&value) {
+      return None;
+   }
+   let immediate = i32::try_from(value).ok()?.cast_unsigned() & 0x1F_FFFF;
+   let (low, high) = (immediate & 3, immediate >> 2);
+   Some((word & !0x60FF_FFE0) | (low << 29) | (high << 5))
+}
+
+/// `word` as a branch or literal load, its `bits`-wide word offset at `shift`
+/// set so it reaches `target` from `to`.
+fn move_branch(word: u32, target: usize, to: usize, bits: u32, shift: u32) -> Option<u32> {
+   let offset = target.wrapping_sub(to).cast_signed();
+   if offset & 3 != 0 {
+      return None;
+   }
+   let value = offset >> 2;
+   let range = 1 << (bits - 1);
+   if !(-range..range).contains(&value) {
+      return None;
+   }
+   let mask = ((1u32 << bits) - 1) << shift;
+   let value = i32::try_from(value).ok()?.cast_unsigned() & ((1u32 << bits) - 1);
+   Some((word & !mask) | (value << shift))
+}
+
+/// `value`'s low `bits` as a signed number.
+const fn signed(value: u32, bits: u32) -> isize {
+   let shift = 32 - bits;
+   ((value << shift).cast_signed() >> shift) as isize
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      CALL_X16,
+      Fate,
+      LOAD_LR,
+      Reach,
+      SAVE_LR,
+      branch,
+      fate,
+      plan,
+      relocate,
+      signed,
+      stub,
+      trampoline,
+   };
+   use crate::arm64::{
+      Insn,
+      decode,
+   };
+
+   const NOP: u32 = 0xD503_201F;
+   const RET: u32 = 0xD65F_03C0;
+   const SP: u32 = 0xD100_43FF; // sub sp, sp, #0x10
+   const STP: u32 = 0xA9BF_7BFD; // stp x29, x30, [sp, #-0x10]!
+   const BRANCH: u32 = 0x1400_0004; // b pc+0x10
+   const CALL: u32 = 0x9400_0004; // bl pc+0x10
+   const COND: u32 = 0x5400_0080; // b.eq pc+0x10
+   const TBZ: u32 = 0x3600_0080; // tbz w0, #0, pc+0x10
+   const ADRP: u32 = 0x9000_0000; // adrp x0, pc page
+   const ADR: u32 = 0x1000_0000; // adr x0, pc
+   const LDR: u32 = 0x5800_0080; // ldr x0, pc+0x10
+
+   /// Where `word` at `pc` points: a branch or `adr` target, an `adrp` page,
+   /// or a literal's address.
+   fn target_of(word: u32, pc: usize) -> usize {
+      match decode(word, pc) {
+         Insn::B { target }
+         | Insn::Bl { target }
+         | Insn::BCond { target, .. }
+         | Insn::Cbz { target, .. }
+         | Insn::Tbz { target, .. }
+         | Insn::Adr { target, .. } => target,
+         Insn::Adrp { page, .. } => page,
+         _ => pc.wrapping_add_signed(signed((word >> 5) & 0x7FFFF, 19) << 2),
+      }
+   }
+
+   #[test]
+   fn simple_prologue_needs_no_reach() {
+      let steal = plan(&[STP, SP, NOP], 0x1000);
+      assert_eq!(steal.len, 3);
+      assert_eq!(steal.reach, Reach::None);
+      assert!(!steal.expands);
+   }
+
+   #[test]
+   fn a_branch_ends_the_window() {
+      assert_eq!(fate(BRANCH, 0x1000), Fate::Tail);
+      assert_eq!(fate(RET, 0x1000), Fate::Ends);
+      let steal = plan(&[BRANCH, NOP, NOP], 0x1000);
+      assert_eq!(steal.len, 1);
+      assert_eq!(steal.reach, Reach::Branch);
+   }
+
+   #[test]
+   fn reach_is_the_widest_instruction() {
+      assert_eq!(plan(&[ADRP, COND, TBZ], 0x1000).reach, Reach::Adrp);
+      assert_eq!(plan(&[COND, CALL, NOP], 0x1000).reach, Reach::Branch);
+      assert_eq!(plan(&[TBZ, NOP, NOP], 0x1000).reach, Reach::Short);
+   }
+
+   #[test]
+   fn literals_and_adr_need_expansion() {
+      assert!(plan(&[LDR, NOP, NOP], 0x1000).expands);
+      assert!(plan(&[ADR, NOP, NOP], 0x1000).expands);
+      assert_eq!(plan(&[LDR, NOP, NOP], 0x1000).reach, Reach::Cond);
+   }
+
+   #[test]
+   fn relocate_keeps_the_target() {
+      let (from, to) = (0x1000, 0x6000);
+      for word in [BRANCH, CALL, COND, TBZ, ADR, LDR] {
+         let moved = relocate(word, from, to).unwrap();
+         assert_eq!(target_of(moved, to), target_of(word, from));
+      }
+   }
+
+   #[test]
+   fn relocate_refuses_out_of_reach() {
+      let far = 0x20_0000;
+      assert!(relocate(COND, 0x1000, far).is_none());
+      assert!(relocate(TBZ, 0x1000, far).is_none());
+      assert!(relocate(ADR, 0x1000, far).is_none());
+      assert!(relocate(BRANCH, 0x1000, far).is_some());
+      assert!(relocate(ADRP, 0x1000, 0x20_0000_0000).is_none());
+   }
+
+   #[test]
+   fn adrp_keeps_its_page() {
+      let (from, to) = (0x1_0000_0000, 0x1_0000_8000);
+      let word = ADRP | (3 << 29) | (7 << 5); // adrp x0, from page + 0x7000
+      let moved = relocate(word, from, to).unwrap();
+      assert_eq!(target_of(moved, to), target_of(word, from));
+   }
+
+   #[test]
+   fn branch_reaches_within_128_mib() {
+      assert_eq!(target_of(branch(0x1000, 0x2000).unwrap(), 0x1000), 0x2000);
+      assert!(branch(0x1000, 0x2000_0000).is_none());
+   }
+
+   #[test]
+   fn trampoline_replays_and_returns() {
+      let (pc, to) = (0x1000, 0x8000);
+      let code = trampoline(&[STP, SP, NOP, NOP], pc, to).unwrap();
+      assert_eq!(&code[..4], &[STP, SP, NOP, NOP]);
+      assert_eq!(target_of(code[4], to + 16), pc + 16);
+   }
+
+   #[test]
+   fn trampoline_expands_a_conditional() {
+      let (pc, to) = (0x1000, 0x20_0000); // past b.cond's reach
+      let code = trampoline(&[COND, NOP, NOP, NOP], pc, to).unwrap();
+      match decode(code[0], to) {
+         Insn::BCond { cond, target } => {
+            assert_eq!(cond, 1); // inverted
+            assert_eq!(target, to + 8);
+         },
+         other => panic!("{other:?}"),
+      }
+      assert_eq!(target_of(code[1], to + 4), 0x1010);
+   }
+
+   #[test]
+   fn trampoline_expands_adr() {
+      let (pc, to) = (0x1000, 0x20_0000);
+      let code = trampoline(&[ADR, NOP, NOP, NOP], pc, to).unwrap();
+      assert_eq!(code[0] & 0xFFE0_001F, 0xD280_0000); // movz x0, #0x1000
+      assert_eq!(code[0] & 0x1F, 0);
+      assert_eq!((code[0] >> 5) & 0xFFFF, 0x1000);
+   }
+
+   #[test]
+   fn trampoline_refuses_a_window_that_ends_early() {
+      assert!(trampoline(&[RET, NOP, NOP, NOP], 0x1000, 0x8000).is_err());
+   }
+
+   #[test]
+   fn stub_dispatches_through_the_slot() {
+      let (pc, to, slot) = (0x1000, 0x8000, 0x59e_2258);
+      let code = stub(&[STP], pc, to, slot).unwrap();
+      assert_eq!(code[0], SAVE_LR);
+      assert_eq!(target_of(code[1], to + 4), slot & !0xFFF);
+      assert_eq!(
+         usize::try_from((code[2] >> 10) & 0xFFF).unwrap() * 8,
+         slot & 0xFFF
+      );
+      match decode(code[3], to + 12) {
+         Insn::Adr { rd: 9, target } => assert_eq!(target, to + 28),
+         other => panic!("{other:?}"),
+      }
+      assert_eq!(code[4], CALL_X16);
+      assert_eq!(code[5], LOAD_LR);
+      assert_eq!(code[6], RET);
+      assert_eq!(code[7], LOAD_LR);
+      assert_eq!(code[8], STP);
+      assert_eq!(target_of(code[9], to + 36), pc + 4);
+   }
+}

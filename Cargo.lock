@@ -1128,6 +1128,7 @@ dependencies = [
  "memchr",
  "misstep",
  "object 0.41.0",
+ "phoenix-hook",
  "phoenix-sigs",
  "phoenix-wire",
  "rsa",

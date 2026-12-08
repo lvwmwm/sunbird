@@ -247,15 +247,44 @@ pub struct MachOFile<'a> {
    /// `(vmaddr, file offset, size)` per instruction section, to map a link
    /// address back to its byte in the file.
    code:      Vec<(usize, usize, usize)>,
+   /// `(vmaddr, size)` after the last section of each writable segment that
+   /// stays writable, where a patch can keep its scratch slots.
+   free:      Vec<(usize, usize)>,
+   /// `(vmaddr, file offset, file size)` of `__TEXT`, whose header padding is
+   /// mapped executable ahead of the first section.
+   text_segment: (usize, usize, usize),
+   /// File offset of the first section, the end of the header padding.
+   payload:      usize,
 }
 
 impl MachOFile<'_> {
-   /// File offset of a link address, if it falls in an instruction section.
+   /// File offset of a link address, if it falls in an instruction section or
+   /// in `__TEXT`'s header padding.
    #[must_use]
    pub fn file_offset(&self, vaddr: usize) -> Option<usize> {
-      self.code.iter().find_map(|&(addr, offset, size)| {
-         (vaddr >= addr && vaddr < addr + size).then(|| offset + (vaddr - addr))
-      })
+      self
+         .code
+         .iter()
+         .find_map(|&(addr, offset, size)| {
+            (vaddr >= addr && vaddr < addr + size).then(|| offset + (vaddr - addr))
+         })
+         .or_else(|| {
+            let (addr, offset, size) = self.text_segment;
+            (vaddr >= addr && vaddr < addr + size).then(|| offset + (vaddr - addr))
+         })
+   }
+
+   /// `(vmaddr, size)` of unused space at the end of each writable segment
+   /// that stays writable at runtime, past every section.
+   #[must_use]
+   pub fn free(&self) -> &[(usize, usize)] {
+      &self.free
+   }
+
+   /// File offset of the first section, which ends the load-command padding.
+   #[must_use]
+   pub const fn payload_start(&self) -> usize {
+      self.payload
    }
 }
 
@@ -313,16 +342,24 @@ impl<'a> MachOFile<'a> {
       // included.
       let mut by_index = Vec::new();
       let mut text = 0;
+      let mut text_segment = (0, 0, 0);
+      let mut payload = data.len();
       let mut fixups = None;
       let mut starts = None;
       let mut linkedit = None;
       let mut code = Vec::new();
+      let mut free = Vec::new();
       for command in header.load_commands(endian, data, 0).map_err(parse)? {
          match command.map_err(parse)?.variant().map_err(parse)? {
             LoadCommandVariant::Segment64(segment, sections) => {
                let vmaddr = segment.vmaddr(endian);
                if segment.name() == b"__TEXT" {
                   text = vmaddr;
+                  text_segment = (
+                     usize::try_from(vmaddr).map_err(address)?,
+                     usize::try_from(segment.fileoff(endian)).map_err(address)?,
+                     usize::try_from(segment.filesize(endian)).map_err(address)?,
+                  );
                }
                if segment.name() == b"__LINKEDIT" {
                   linkedit = Some((vmaddr, segment.fileoff(endian)));
@@ -337,6 +374,9 @@ impl<'a> MachOFile<'a> {
                   by_index.push(None);
                   for section in segment.sections(endian, sections).map_err(parse)? {
                      let start = section.offset(endian) as usize;
+                     if start != 0 {
+                        payload = payload.min(start);
+                     }
                      let length = usize::try_from(section.size(endian)).map_err(address)?;
                      let instructions =
                         macho::S_ATTR_PURE_INSTRUCTIONS.0 | macho::S_ATTR_SOME_INSTRUCTIONS.0;
@@ -360,8 +400,29 @@ impl<'a> MachOFile<'a> {
                owned.resize(usize::try_from(segment.vmsize(endian)).map_err(address)?, 0);
                let initprot = segment.initprot(endian).0;
                by_index.push(Some((image.segments.len(), bytes)));
+               let start = usize::try_from(vmaddr).map_err(address)?;
+               let limit = start
+                  .checked_add(usize::try_from(segment.vmsize(endian)).map_err(address)?)
+                  .ok_or_else(truncated)?;
+               let mut used = start;
+               for section in segment.sections(endian, sections).map_err(parse)? {
+                  let addr = usize::try_from(section.addr(endian)).map_err(address)?;
+                  let size = usize::try_from(section.size(endian)).map_err(address)?;
+                  let offset = section.offset(endian) as usize;
+                  if offset != 0 {
+                     payload = payload.min(offset);
+                  }
+                  used = used.max(addr.checked_add(size).ok_or_else(truncated)?);
+               }
+               // `__DATA_CONST` is read-only once dyld applies its fixups.
+               if initprot & macho::VM_PROT_WRITE.0 != 0
+                  && segment.name() != b"__DATA_CONST"
+                  && used < limit
+               {
+                  free.push((used, limit - used));
+               }
                image.segments.push(Segment {
-                  addr:       usize::try_from(vmaddr).map_err(address)?,
+                  addr:       start,
                   bytes:      Cow::Owned(owned),
                   executable: initprot & macho::VM_PROT_EXECUTE.0 != 0,
                   writable:   initprot & macho::VM_PROT_WRITE.0 != 0,
@@ -427,6 +488,9 @@ impl<'a> MachOFile<'a> {
          image,
          machine,
          code,
+         free,
+         text_segment,
+         payload,
       })
    }
 }
