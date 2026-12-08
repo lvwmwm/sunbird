@@ -241,6 +241,26 @@ fn seams(image: &Image<'_>, sections: &[Section]) {
    for (name, (count, starts)) in buckets {
       println!("  {name:<24} {count:>7}  {starts:>7} to function starts");
    }
+   let tables = phoenix_hook::seams::tables(image);
+   let entries = tables.iter().map(|table| table.targets.len()).sum::<usize>();
+   let longest = tables
+      .iter()
+      .map(|table| table.targets.len())
+      .max()
+      .unwrap_or(0);
+   println!(
+      "{} tables of consecutive slots, {entries} entries, longest {longest}",
+      tables.len()
+   );
+   let mut lengths = HashMap::<usize, usize>::new();
+   for table in &tables {
+      *lengths.entry(table.targets.len()).or_default() += 1;
+   }
+   let mut lengths = lengths.into_iter().collect::<Vec<_>>();
+   lengths.sort_unstable_by_key(|&(length, _)| std::cmp::Reverse(length));
+   for (length, count) in lengths.into_iter().take(8) {
+      println!("  {count:>6} tables of {length}");
+   }
 }
 
 /// What a one-instruction trampoline would steal from every function the

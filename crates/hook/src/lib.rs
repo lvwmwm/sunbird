@@ -100,6 +100,8 @@ pub enum Error {
    Unmapped { addr: usize },
    #[error("{addr:#x} is not the entry of a dispatch stub")]
    NoDispatch { addr: usize },
+   #[error("{addr:#x} is not a pointer slot into code")]
+   NoSeam { addr: usize },
    #[error("mprotect {addr:#x}")]
    Protect {
       addr:   usize,
