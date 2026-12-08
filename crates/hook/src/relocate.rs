@@ -115,6 +115,32 @@ pub fn branch(at: usize, target: usize) -> Option<u32> {
    Some(0x1400_0000 | value)
 }
 
+/// The target of the entry branch `word` at `site`, when it is one.
+#[must_use]
+pub fn entry(word: u32, site: usize) -> Option<usize> {
+   match arm64::decode(word, site) {
+      Insn::B { target } => Some(target),
+      _ => None,
+   }
+}
+
+/// The handler slot that the stub `stub` at `stub_at` loads, or `None` when
+/// it is no dispatch stub.
+#[must_use]
+pub fn slot(stub: &[u32], stub_at: usize) -> Option<usize> {
+   stub.iter().enumerate().find_map(|(index, &word)| {
+      let Insn::Adrp { rd: 16, page } = arm64::decode(word, stub_at + index * 4) else {
+         return None;
+      };
+      let load = *stub.get(index + 1)?;
+      if load & 0xFFC0_0000 != 0xF940_0000 || (load >> 5) & 0x1F != 16 || load & 0x1F != 16 {
+         return None;
+      }
+      let offset = usize::try_from((load >> 10) & 0xFFF).ok()? * 8;
+      Some(page + offset)
+   })
+}
+
 /// Why a prologue cannot be hooked.
 #[derive(Debug, flub::Error)]
 pub enum Error {
@@ -426,11 +452,13 @@ mod tests {
       MSR_NZCV,
       Reach,
       branch,
+      entry,
       fate,
       ldp_post,
       plan,
       relocate,
       signed,
+      slot,
       stp_pre,
       stub,
       trampoline,
@@ -612,6 +640,15 @@ mod tests {
          target_of(code[replay_at + 1], to + (replay_at + 1) * 4),
          pc + 4
       );
+   }
+
+   #[test]
+   fn slot_reads_back_from_the_stub() {
+      let (pc, to, at) = (0x047d_8aac, 0x30f0, 0x59e_2258);
+      let code = stub(&[STP], pc, to, at).unwrap();
+      assert_eq!(slot(&code, to), Some(at));
+      assert_eq!(entry(branch(pc, to).unwrap(), pc), Some(to));
+      assert_eq!(entry(STP, pc), None);
    }
 
    #[test]
