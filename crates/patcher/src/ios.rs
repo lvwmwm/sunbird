@@ -347,6 +347,22 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
    // through slots its constructor fills, so the framework must depend on it
    // even though the executable already loads it.
    load_weak(path, data, LOADER_PATH)?;
+   hook_bridge(path, data)?;
+   Ok(())
+}
+
+/// Points the bridge's dispatch entry at a stub in the pool, where the loader
+/// installs its handler at startup.
+fn hook_bridge(path: &str, data: &mut [u8]) -> Result<(), Error> {
+   let site = {
+      let file = MachOFile::parse(path, data).map_err(Error::Elf)?;
+      let found = ios::bridge(&file.image).map_err(Error::Host)?;
+      file.image
+         .read_usize(found.vtable + found.dispatch)
+         .ok_or_else(|| Error::Host(format!("{path}: the dispatch slot is unmapped")))?
+   };
+   let mut pool = Pool::new(data)?;
+   pool.hook(data, site)?;
    Ok(())
 }
 
@@ -571,6 +587,34 @@ mod tests {
       assert_eq!(second.slot, hook.slot + 8);
       // A site that starts no function is refused, not patched.
       assert!(pool.hook(&mut data, site + 2).is_err());
+   }
+
+   /// `PHOENIX_FAT_CLIENT=<path to PhoenixFatClient> cargo test -p patcher -- --ignored`
+   #[test]
+   #[ignore = "needs a PhoenixFatClient binary"]
+   fn patches_the_bridge_dispatch() {
+      let path = std::env::var("PHOENIX_FAT_CLIENT").unwrap();
+      let mut data = std::fs::read(path).unwrap();
+      patch_framework("PhoenixFatClient", &mut data).unwrap();
+      let file = MachOFile::parse("PhoenixFatClient", &data).unwrap();
+      let found = ios::bridge(&file.image).unwrap();
+      let site = file.image.read_usize(found.vtable + found.dispatch).unwrap();
+      // `__TEXT` starts at file offset 0 in this binary, so the stub's
+      // address is its file offset.
+      let stub_at = relocate::entry(file.image.read_u32(site).unwrap(), site).unwrap();
+      let stub = (0..48usize)
+         .map(|index| {
+            let at = stub_at + index * 4;
+            u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+         })
+         .collect::<Vec<_>>();
+      let slot = relocate::slot(&stub, stub_at).unwrap();
+      assert!(
+         file.image
+            .segments
+            .iter()
+            .any(|segment| segment.writable && segment.contains(slot))
+      );
    }
 
    /// `PHOENIX_FAT_CLIENT=<path to PhoenixFatClient> cargo test -p patcher -- --ignored`
