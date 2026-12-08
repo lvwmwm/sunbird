@@ -256,6 +256,9 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
    let at = to + code.len() * 4;
    code.push(adrp(16, slot, at).ok_or(Error::Slot { at: to, slot })?);
    code.push(ldr(16, 16, slot & ADRP_MASK).ok_or(Error::Slot { at: to, slot })?);
+   // An unfilled slot, when the loader installed no handler, falls through
+   // to the replay.
+   code.push(0xB400_0050); // cbz x16, +8
    code.push(0xD63F_0200); // blr x16
    code.push(ldr(17, 31, 24).ok_or(Error::Slot { at: to, slot })?); // done
    let check = code.len();
@@ -689,7 +692,8 @@ mod tests {
          usize::try_from((code[store + 4] >> 10) & 0xFFF).unwrap() * 8,
          slot & 0xFFF
       );
-      assert_eq!(code[store + 5], 0xD63F_0200); // blr x16
+      assert_eq!(code[store + 5], 0xB400_0050); // cbz x16, +8: no handler
+      assert_eq!(code[store + 6], 0xD63F_0200); // blr x16
       // The replay starts with the stolen instruction and branches back.
       let replay = (replay_at - to) / 4;
       assert_eq!(code[replay], STP);
