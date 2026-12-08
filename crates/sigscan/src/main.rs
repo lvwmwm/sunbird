@@ -20,7 +20,10 @@
 //! RVA. Every address printed carries its RVA too, for a live process's base.
 
 use std::{
-   collections::HashMap,
+   collections::{
+      BTreeSet,
+      HashMap,
+   },
    env,
    fs,
 };
@@ -63,8 +66,8 @@ use phoenix_sigs::{
 
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
                      main.jsbundle> [check | strings <text> | refs <addr> [end] | dis <addr> \
-                     [count] | explain <addr> | ops <addr> [count] | relocate | source <path \
-                     suffix>]";
+                     [count] | explain <addr> | ops <addr> [count] | relocate | seams | source \
+                     <path suffix>]";
 
 #[expect(
    clippy::too_many_lines,
@@ -121,6 +124,10 @@ fn main() -> misstep::Result<()> {
                .map_or(0, |segment| segment.addr),
          };
          sweep(image, to);
+         Ok(())
+      },
+      Some("seams") if image.pointer_width == 8 => {
+         seams(image);
          Ok(())
       },
       Some("ops") => {
@@ -183,6 +190,37 @@ fn main() -> misstep::Result<()> {
       },
       Some(_) => Err(misstep::Report::msg(USAGE)),
    }
+}
+
+/// Counts the pointer slots in data that name code, the surface a runtime
+/// mirror can swap.
+fn seams(image: &Image<'_>) {
+   let slots = phoenix_hook::seams::slots(image);
+   let starts = image
+      .functions()
+      .into_iter()
+      .map(|(start, _)| start)
+      .collect::<BTreeSet<_>>();
+   let targets = slots.iter().map(|slot| slot.target).collect::<BTreeSet<_>>();
+   let named = targets.iter().filter(|target| starts.contains(target)).count();
+   let writable = slots
+      .iter()
+      .filter(|slot| {
+         image
+            .segments
+            .iter()
+            .any(|segment| segment.writable && segment.contains(slot.at))
+      })
+      .count();
+   println!("{} pointer slots into code", slots.len());
+   println!(
+      "  {} distinct targets, {named} of them function starts",
+      targets.len()
+   );
+   println!(
+      "  {writable} slots in writable segments, {} in read-only ones",
+      slots.len() - writable
+   );
 }
 
 /// What a one-instruction trampoline would steal from every function the
