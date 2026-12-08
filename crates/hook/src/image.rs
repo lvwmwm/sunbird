@@ -352,6 +352,8 @@ impl Image<'static> {
             // `(fileoff - vmaddr)` of `__LINKEDIT` and `__TEXT`'s vmaddr, so a
             // file offset there maps to memory; then the starts' file range.
             let (mut linkedit, mut text, mut starts) = (None, None, None);
+            // The first section, whose file offset ends `__TEXT`'s padding.
+            let mut first_section: Option<usize> = None;
             let mut push = |addr: usize, len: usize, executable: bool, writable: bool| {
                let addr = addr.wrapping_add_signed(slide);
                // SAFETY: dyld maps the segment for the image's lifetime.
@@ -382,6 +384,7 @@ impl Image<'static> {
                         let section = command + SEGMENT_COMMAND_SIZE + at * SECTION_SIZE;
                         let flags = u32_at(section + 64);
                         let (addr, size) = (word_at(section + 32), word_at(section + 40));
+                        first_section = Some(first_section.map_or(addr, |first: usize| first.min(addr)));
                         push(addr, size, flags & INSTRUCTIONS != 0, false);
                      }
                   } else if readable {
@@ -397,6 +400,14 @@ impl Image<'static> {
                   build_id = BuildId::from_bytes(uuid);
                }
                command += u32_at(command + 4) as usize;
+            }
+            // The header padding before the first section maps with `__TEXT`,
+            // and patchers put entry veneers and dispatch stubs there.
+            if let (Some(text), Some(first)) = (text, first_section) {
+               let start = text + 32 + usize::try_from(u32_at(base + 20)).unwrap_or(0);
+               if start < first {
+                  push(start, first - start, true, false);
+               }
             }
             let function_starts = match (starts, linkedit, text) {
                (Some((offset, len)), Some((vmaddr, fileoff)), Some(text)) if len > 0 => {

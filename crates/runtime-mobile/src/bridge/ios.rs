@@ -25,13 +25,18 @@ use std::{
       OnceLock,
       PoisonError,
       atomic::{
+         AtomicBool,
          AtomicPtr,
          Ordering,
       },
    },
 };
 
-use phoenix_hook::image::Image;
+use phoenix_hook::{
+   dispatch::Dispatch as Handlers,
+   image::Image,
+   relocate::Context,
+};
 use phoenix_sigs::ios;
 use phoenix_wire::{
    Value,
@@ -69,6 +74,8 @@ static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
 static HOST_CALL: OnceLock<HostCall> = OnceLock::new();
 /// The host callbacks' `data`, the first argument of every host call.
 static CALLBACKS: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+/// Handlers in the dispatch stubs the patcher left in the bridge.
+static HANDLERS: Mutex<Handlers> = Mutex::new(Handlers::new());
 /// View frames for the guest, each wrapped in a kind-4 batch.
 static INJECTED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 /// UI batches for the host, with their 4 zero bytes. The guest makes every UI
@@ -95,6 +102,21 @@ pub fn start(image: &Image<'static>) {
    }
 }
 
+/// Logs the first dispatch that passes the stub, to prove the chain.
+extern "C" fn observed(context: *mut Context) {
+   static ONCE: AtomicBool = AtomicBool::new(false);
+   if ONCE.swap(true, Ordering::Relaxed) {
+      return;
+   }
+   // SAFETY: the stub passes a live context for this call.
+   let context = unsafe { &*context };
+   log::info!(
+      "bridge: dispatch stub at {:#x} saw x0 {:#x}",
+      context.site,
+      context.x[0]
+   );
+}
+
 fn hook(image: &Image<'static>) -> Result<(), BridgeError> {
    let found = ios::bridge(image).map_err(BridgeError::Anchor)?;
    swap(
@@ -115,7 +137,19 @@ fn hook(image: &Image<'static>) -> Result<(), BridgeError> {
          // SAFETY: as above, for the guest's calls.
          let _ = HOST_CALL.set(unsafe { transmute::<usize, HostCall>(original) });
       },
-   )
+   )?;
+   if let Some(&original) = DISPATCH.get()
+      && Handlers::slot(image, original as usize).is_some()
+   {
+      let mut handlers = HANDLERS.lock().unwrap_or_else(PoisonError::into_inner);
+      // SAFETY: the stub calls the handler with its context ABI, and
+      // `observed` only reads it.
+      match unsafe { handlers.install(image, original as usize, observed) } {
+         Ok(previous) => log::info!("bridge: dispatch handler over {previous:#x}"),
+         Err(err) => log::warn!("bridge: {err}"),
+      }
+   }
+   Ok(())
 }
 
 /// Swaps `hook` into the vtable word at `slot`. `keep` gets what the slot held

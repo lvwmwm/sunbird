@@ -15,6 +15,7 @@ use std::{
 // scanning uses dl_iterate_phdr on Unix and PE module enumeration on Windows.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
 pub mod arm64;
+pub mod dispatch;
 pub mod image;
 pub mod pattern;
 pub mod relocate;
@@ -96,6 +97,8 @@ pub enum Error {
    },
    #[error("{addr:#x} is not in any mapping")]
    Unmapped { addr: usize },
+   #[error("{addr:#x} is not the entry of a dispatch stub")]
+   NoDispatch { addr: usize },
    #[error("mprotect {addr:#x}")]
    Protect {
       addr:   usize,
