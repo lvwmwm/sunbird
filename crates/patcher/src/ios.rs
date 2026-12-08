@@ -155,7 +155,7 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
          Target::Framework => patch_framework(&record.name, &mut data)?,
          Target::Bundle => offer_switch(&mut data),
          Target::Executable => load_weak(&record.name, &mut data, LOADER_PATH)?,
-         Target::InfoPlist => strip_supported_devices(&mut data),
+         Target::InfoPlist => prepare_info_plist(&mut data),
          Target::Aliases => {
             if let Some(restored) =
                icon_aliases::restore(&data, icon_aliases::Format::Ios { shared: &shared })
@@ -491,8 +491,21 @@ impl Pool {
    }
 }
 
-/// Removes `UISupportedDevices` from an XML `Info.plist` so thinned iPad IPAs
-/// can be sideloaded onto iPhones (which `UIDeviceFamily` already allows).
+/// The iOS version the loader is built for, which the bundle now claims.
+const IOS_MINIMUM: &str = "16.0";
+/// Its major, so an older claim is never raised.
+const IOS_MINIMUM_MAJOR: u32 = 16;
+
+/// Makes an XML `Info.plist` installable on iOS 16: drops
+/// `UISupportedDevices` so thinned iPad IPAs sideload onto iPhones (which
+/// `UIDeviceFamily` already allows), and lowers `MinimumOSVersion`, which
+/// Discord sets to its own floor and the installer enforces.
+fn prepare_info_plist(data: &mut Vec<u8>) {
+   strip_supported_devices(data);
+   lower_minimum_os(data);
+}
+
+/// Removes `UISupportedDevices` from an XML `Info.plist`.
 fn strip_supported_devices(data: &mut Vec<u8>) {
    let Ok(text) = std::str::from_utf8(data) else {
       return;
@@ -513,6 +526,22 @@ fn strip_supported_devices(data: &mut Vec<u8>) {
       remove_end += 1;
    }
    data.drain(line_start..remove_end);
+}
+
+/// Replaces `MinimumOSVersion` with [`IOS_MINIMUM`] when it claims a newer
+/// major, leaving an equal or older claim alone.
+fn lower_minimum_os(data: &mut Vec<u8>) {
+   let Some((at, len)) = std::str::from_utf8(data).ok().and_then(|text| {
+      let key = text.find("<key>MinimumOSVersion</key>")?;
+      let rest = &text[key..];
+      let at = key + rest.find("<string>")? + "<string>".len();
+      let len = text[at..].find("</string>")?;
+      let major = text[at..at + len].split('.').next()?.parse::<u32>().ok()?;
+      (major > IOS_MINIMUM_MAJOR).then_some((at, len))
+   }) else {
+      return;
+   };
+   data.splice(at..at + len, IOS_MINIMUM.bytes());
 }
 
 #[cfg(test)]
@@ -541,6 +570,28 @@ mod tests {
       assert!(!out.contains("UISupportedDevices"));
       assert!(!out.contains("iPad14,1"));
       assert!(out.contains("UIDeviceFamily"));
+   }
+
+   #[test]
+   fn lowers_minimum_os_without_supported_devices() {
+      let mut plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<dict>
+	<key>MinimumOSVersion</key>
+	<string>18.0</string>
+</dict>
+"#
+      .to_vec();
+      prepare_info_plist(&mut plist);
+      let out = String::from_utf8(plist).unwrap();
+      assert!(out.contains("<string>16.0</string>"), "{out}");
+   }
+
+   #[test]
+   fn keeps_an_older_minimum_os() {
+      let mut plist = b"<dict><key>MinimumOSVersion</key><string>15.0</string></dict>".to_vec();
+      prepare_info_plist(&mut plist);
+      let out = String::from_utf8(plist).unwrap();
+      assert!(out.contains("<string>15.0</string>"), "{out}");
    }
 
    /// `PHOENIX_FAT_CLIENT=<path to PhoenixFatClient> cargo test -p patcher -- --ignored`
