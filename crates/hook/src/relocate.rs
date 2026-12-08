@@ -336,6 +336,17 @@ fn expand(code: &mut Vec<u32>, word: u32, from: usize, at: usize) -> Result<(), 
          })?;
       },
       Insn::Adr { rd, target } => address(code, rd, target),
+      Insn::Other(_) if is_literal(word) => {
+         let target = from.wrapping_add_signed(signed((word >> 5) & 0x7FFFF, 19) << 2);
+         let rt = u8::try_from(word & 0x1F).map_err(|_| blocked("literal load"))?;
+         let load = match word & 0xFF00_0000 {
+            0x1800_0000 => 0xB860_0800, // ldr wT, [xT]
+            0x5800_0000 => 0xF860_0800, // ldr xT, [xT]
+            _ => return Err(blocked("literal load")),
+         };
+         address(code, rt, target);
+         code.push(load | (u32::from(rt) << 16) | (u32::from(rt) << 5) | u32::from(rt));
+      },
       _ => return Err(blocked("PC-relative instruction")),
    }
    Ok(())
@@ -588,6 +599,15 @@ mod tests {
       assert_eq!(code[0] & 0xFFE0_001F, 0xD280_0000); // movz x0, #0x1000
       assert_eq!(code[0] & 0x1F, 0);
       assert_eq!((code[0] >> 5) & 0xFFFF, 0x1000);
+   }
+
+   #[test]
+   fn trampoline_expands_a_literal() {
+      let (pc, to) = (0x1000, 0x20_0000);
+      let code = trampoline(&[LDR, NOP, NOP, NOP], pc, to).unwrap();
+      assert_eq!(code[0] & 0xFFE0_001F, 0xD280_0000); // movz x0, #0x1010
+      assert_eq!((code[0] >> 5) & 0xFFFF, 0x1010);
+      assert_eq!(code[1], 0xF860_0800); // ldr x0, [x0]
    }
 
    #[test]

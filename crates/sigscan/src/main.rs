@@ -112,7 +112,15 @@ fn main() -> misstep::Result<()> {
          check(image, &ix, family, parsed.machine(), macho)
       },
       Some("relocate") if tools.arm64 => {
-         sweep(image);
+         let to = match args.get(2) {
+            Some(_) => addr(2)?,
+            None => image
+               .segments
+               .iter()
+               .find(|segment| segment.executable)
+               .map_or(0, |segment| segment.addr),
+         };
+         sweep(image, to);
          Ok(())
       },
       Some("ops") => {
@@ -178,14 +186,16 @@ fn main() -> misstep::Result<()> {
 }
 
 /// What a one-instruction trampoline would steal from every function the
-/// image lists, and how far it would have to sit from the site.
-fn sweep(image: &Image<'_>) {
+/// image lists, and whether it builds when placed at `to`.
+fn sweep(image: &Image<'_>, to: usize) {
    const VENEER: usize = 4;
    let mut functions = 0usize;
    let mut short = 0usize;
    let mut unmapped = 0usize;
    let mut reach = [0usize; 5];
    let mut expands = 0usize;
+   let mut built = 0usize;
+   let mut failed = [0usize; 4];
    let mut examples = Vec::new();
    for &(start, end) in &image.functions() {
       functions += 1;
@@ -206,6 +216,13 @@ fn sweep(image: &Image<'_>) {
          Reach::Adrp => 4,
       }] += 1;
       expands += usize::from(steal.expands);
+      match relocate::trampoline(&[word], start, to) {
+         Ok(_) => built += 1,
+         Err(relocate::Error::Replay { .. }) => failed[0] += 1,
+         Err(relocate::Error::Branch { .. }) => failed[1] += 1,
+         Err(relocate::Error::Aligned { .. }) => failed[2] += 1,
+         Err(relocate::Error::Slot { .. }) => failed[3] += 1,
+      }
       if steal.expands && examples.len() < 5 {
          let code = image.read(start, VENEER).unwrap_or_default();
          let text = arm64::disasm(code, start, 1)
@@ -234,6 +251,16 @@ fn sweep(image: &Image<'_>) {
       println!("  {name:<22}  {count} ({})", percent(*count));
    }
    println!("  needs expansion         {expands} ({})", percent(expands));
+   let total_failed = failed.iter().sum::<usize>();
+   println!(
+      "  trampolines at {to:#x}  {built} built, {total_failed} failed"
+   );
+   if total_failed != 0 {
+      println!(
+         "    replay {} branch {} aligned {} slot {}",
+         failed[0], failed[1], failed[2], failed[3]
+      );
+   }
    for example in examples {
       println!("  {example}");
    }
