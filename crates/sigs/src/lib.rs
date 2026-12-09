@@ -13,6 +13,7 @@ pub mod index;
 #[cfg(desktop_locators)]
 pub mod layout;
 pub mod ios;
+#[cfg(feature = "file")] pub mod objc;
 pub mod locate;
 pub mod registry;
 

@@ -67,8 +67,8 @@ use phoenix_sigs::{
 
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
                      main.jsbundle> [check | strings <text> | refs <addr> [end] | dis <addr> \
-                     [count] | explain <addr> | ops <addr> [count] | relocate | seams | source \
-                     <path suffix>]";
+                     [count] | explain <addr> | objc | ops <addr> [count] | relocate | seams | \
+                     source <path suffix>]";
 
 #[expect(
    clippy::too_many_lines,
@@ -133,6 +133,35 @@ fn main() -> misstep::Result<()> {
             _ => &[],
          };
          seams(image, sections);
+         Ok(())
+      },
+      Some("objc") if image.pointer_width == 8 => {
+         let methods = match &parsed {
+            BinaryFile::MachO(file) => phoenix_sigs::objc::methods(file),
+            _ => Err("not a Mach-O".to_owned()),
+         }
+         .map_err(misstep::Report::msg)?;
+         let classes = methods
+            .iter()
+            .map(|method| method.class.as_str())
+            .collect::<BTreeSet<_>>();
+         let starts = image
+            .functions()
+            .into_iter()
+            .map(|(start, _)| start)
+            .collect::<BTreeSet<_>>();
+         let named = methods
+            .iter()
+            .filter(|method| starts.contains(&method.imp))
+            .count();
+         println!(
+            "{} methods over {} classes, {named} IMPs are function starts",
+            methods.len(),
+            classes.len()
+         );
+         for method in methods.iter().take(8) {
+            println!("  {} {} {:#x}", method.class, method.selector, method.imp);
+         }
          Ok(())
       },
       Some("ops") => {
