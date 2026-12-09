@@ -154,6 +154,11 @@ impl Platform for Mobile {
       Ok(())
    }
 
+   #[cfg(target_os = "ios")]
+   fn console<'js>(&self, ctx: &Ctx<'js>, phoenix: &Object<'js>) -> rquickjs::Result<()> {
+      seams::add_console(ctx, phoenix)
+   }
+
    fn unload(&self, ctx: &Ctx<'_>, plugin: &str) {
       js::unload(ctx, plugin);
    }

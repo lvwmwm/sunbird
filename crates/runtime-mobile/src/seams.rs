@@ -19,6 +19,13 @@ use std::{
    },
 };
 
+use rquickjs::{
+   Ctx,
+   Exception,
+   Function,
+   Object,
+};
+
 /// An ObjC class object.
 type Class = *mut c_void;
 /// An ObjC method.
@@ -75,6 +82,31 @@ pub fn replace(id: &str, imp: usize) -> Option<usize> {
    let (_, method) = seams.iter().find(|(name, _)| name == id)?;
    // SAFETY: the method belongs to a live class in this process.
    Some(unsafe { method_setImplementation(*method as Method, imp) })
+}
+
+/// Adds `phoenix.seams` to the console prompt: every named method, and a
+/// replace by id that returns the implementation it had.
+pub fn add_console<'js>(ctx: &Ctx<'js>, phoenix: &Object<'js>) -> rquickjs::Result<()> {
+   let seams = Object::new(ctx.clone())?;
+   seams.set("list", Function::new(ctx.clone(), names)?)?;
+   let local = ctx.clone();
+   seams.set(
+      "replace",
+      Function::new(
+         ctx.clone(),
+         move |id: String, imp: u64| -> rquickjs::Result<u64> {
+            let at = usize::try_from(imp)
+               .ok()
+               .filter(|&at| at != 0)
+               .ok_or_else(|| Exception::throw_type(&local, "replace: bad address"))?;
+            replace(&id, at)
+               .map(|previous| previous as u64)
+               .ok_or_else(|| Exception::throw_type(&local, &format!("replace: no seam {id}")))
+         },
+      )?,
+   )?;
+   phoenix.set("seams", seams)?;
+   Ok(())
 }
 
 fn enumerate() -> Vec<(String, usize)> {
