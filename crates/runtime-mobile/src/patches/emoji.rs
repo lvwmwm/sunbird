@@ -178,9 +178,6 @@ mod check {
    /// `EmojiContext.intention`'s offset when the dispatch stub is in use.
    #[cfg(target_os = "ios")]
    static INTENTION: AtomicUsize = AtomicUsize::new(0);
-   /// The argument holding `EmojiContext`.
-   #[cfg(target_os = "ios")]
-   static CONTEXT_ARG: AtomicUsize = AtomicUsize::new(0);
 
    pub fn install() {
       CHECK.get_or_init(hook_check);
@@ -192,23 +189,22 @@ mod check {
 
    fn hook_check() -> Option<(Inline, usize)> {
       let image = &phoenix_runtime::state()?.image;
+      #[cfg(target_os = "ios")]
+      if let Some(found) = crate::seams::site("emoji_check") {
+         INTENTION.store(usize::try_from(found.aux).unwrap_or(0), Ordering::Release);
+         match crate::seams::install_dispatch(image, found.site, dispatched) {
+            Ok(previous) => {
+               log::info!("emoji check: dispatch handler over {previous:#x}");
+               return None;
+            },
+            Err(err) => log::warn!("emoji check: {err}"),
+         }
+      }
       let found = crate::located::get("emoji_check", image, true, phoenix_sigs::locate::emoji_check)
          .inspect_err(|err| log::warn!("emoji check: {err}, Nitro-locked emojis stay locked"))
          .ok()?;
       // On Android, ShadowHook picks ARM or Thumb by bit 0, and arm32 code is
       // Thumb.
-      #[cfg(target_os = "ios")]
-      {
-         INTENTION.store(found.intention, Ordering::Release);
-         CONTEXT_ARG.store(found.context, Ordering::Release);
-         match crate::seams::install_dispatch(image, found.func, dispatched) {
-            Ok(previous) => {
-               log::info!("emoji check: dispatch handler over {previous:#x}");
-               return None;
-            },
-            Err(err) => log::debug!("emoji check: no dispatch stub: {err}"),
-         }
-      }
       let target = if cfg!(target_arch = "arm") {
          found.func | 1
       } else {
@@ -241,9 +237,7 @@ mod check {
          let intention_at = INTENTION.load(Ordering::Acquire);
          // SAFETY: Phoenix passes a live context, and the locator gave the
          // intention byte's offset.
-         let context_at = CONTEXT_ARG.load(Ordering::Acquire);
-         let intention =
-            unsafe { *((context.x[context_at] as *const u8).add(intention_at)) };
+         let intention = unsafe { *((context.x[1] as *const u8).add(intention_at)) };
          if intention == CHAT {
             result = USABLE;
          }

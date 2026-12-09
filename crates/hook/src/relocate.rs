@@ -16,6 +16,21 @@ use crate::arm64::{
 /// The 4 KiB page `adrp` addresses, unrelated to the runtime page size.
 const ADRP_MASK: usize = 0xFFF;
 
+/// Marks the site table at the end of a stub pool, "SUNBIRDS" little-endian.
+pub const SITES_MAGIC: u64 = 0x5344_5249_424E_5553;
+
+/// Bytes per site table entry: a name hash, the site, its slot and one word
+/// the site's owner defines.
+pub const SITE_SIZE: usize = 32;
+
+/// The hash a site name is stored as, FNV-1a.
+#[must_use]
+pub fn site_hash(name: &str) -> u64 {
+   name.bytes().fold(0xCBF2_9CE4_8422_2325, |hash, byte| {
+      (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3)
+   })
+}
+
 /// How far a re-encoded instruction can be moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reach {

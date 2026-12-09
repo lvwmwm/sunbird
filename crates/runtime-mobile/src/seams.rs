@@ -6,6 +6,7 @@
 //! already in the binary.
 
 use std::{
+   collections::HashMap,
    ffi::{
       CStr,
       c_char,
@@ -66,6 +67,67 @@ struct Seam {
 
 /// Phoenix's methods by `Class.selector`, filled once after the image loads.
 static SEAMS: OnceLock<Mutex<Vec<(String, Seam)>>> = OnceLock::new();
+
+/// A hooked site, by name.
+#[derive(Clone, Copy, Debug)]
+pub struct Site {
+   pub site: usize,
+   pub slot: usize,
+   /// What the site's owner stored with it.
+   pub aux:  u64,
+}
+
+/// The site table the patcher left at the end of the stub pool.
+static SITES: OnceLock<HashMap<u64, Site>> = OnceLock::new();
+
+/// The site named `name`, if the patcher hooked it.
+pub fn site(name: &str) -> Option<Site> {
+   SITES
+      .get_or_init(|| read_sites().unwrap_or_default())
+      .get(&phoenix_hook::relocate::site_hash(name))
+      .copied()
+}
+
+/// Reads `[entries][count][magic]` from the end of the executable padding,
+/// the lowest executable segment, where the patcher writes it.
+fn read_sites() -> Option<HashMap<u64, Site>> {
+   let image = &phoenix_runtime::state()?.image;
+   let padding = image
+      .segments
+      .iter()
+      .filter(|segment| segment.executable)
+      .min_by_key(|segment| segment.addr)?;
+   let end = padding.addr.checked_add(padding.bytes.len())?;
+   let word = |at: usize| -> Option<u64> {
+      let from = at.checked_sub(padding.addr)?;
+      let bytes = padding.bytes.get(from..from + 8)?;
+      Some(u64::from_le_bytes(bytes.try_into().ok()?))
+   };
+   if word(end.checked_sub(8)?)? != phoenix_hook::relocate::SITES_MAGIC {
+      return None;
+   }
+   let count = usize::try_from(word(end.checked_sub(16)?)?).ok()?;
+   let start = end
+      .checked_sub(16)?
+      .checked_sub(count.checked_mul(phoenix_hook::relocate::SITE_SIZE)?)?;
+   let mut sites = HashMap::new();
+   for index in 0..count {
+      let at = start + index * phoenix_hook::relocate::SITE_SIZE;
+      let (Some(hash), Some(site), Some(slot), Some(aux)) = (
+         word(at),
+         word(at + 8),
+         word(at + 16),
+         word(at + 24),
+      ) else {
+         continue;
+      };
+      let (Ok(site), Ok(slot)) = (usize::try_from(site), usize::try_from(slot)) else {
+         continue;
+      };
+      sites.insert(hash, Site { site, slot, aux });
+   }
+   Some(sites)
+}
 
 /// The dispatch stubs this process installed handlers in.
 static HANDLERS: Mutex<Dispatch> = Mutex::new(Dispatch::new());

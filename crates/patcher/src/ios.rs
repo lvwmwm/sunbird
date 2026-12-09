@@ -350,7 +350,7 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
    let mut pool = Pool::new(data)?;
    hook_bridge(path, data, &mut pool)?;
    hook_emoji(path, data, &mut pool)?;
-   Ok(())
+   pool.finish(data)
 }
 
 /// Points the bridge's dispatch entry at a stub in the pool, where the loader
@@ -363,19 +363,24 @@ fn hook_bridge(path: &str, data: &mut [u8], pool: &mut Pool) -> Result<(), Error
          .read_usize(found.vtable + found.dispatch)
          .ok_or_else(|| Error::Host(format!("{path}: the dispatch slot is unmapped")))?
    };
-   pool.hook(data, site)?;
+   pool.hook(data, site, "bridge_dispatch", 0)?;
    Ok(())
 }
 
 /// Points the emoji check's entry at a stub in the pool, where the loader's
 /// handler decides what Phoenix reports.
 fn hook_emoji(path: &str, data: &mut [u8], pool: &mut Pool) -> Result<(), Error> {
-   let site = {
+   let found = {
       let file = MachOFile::parse(path, data).map_err(Error::Elf)?;
       let ix = Index::new(&file.image, Isa::Aarch64);
-      locate::emoji_check(&ix).map_err(Error::Host)?.func
+      locate::emoji_check(&ix).map_err(Error::Host)?
    };
-   pool.hook(data, site)?;
+   pool.hook(
+      data,
+      found.func,
+      "emoji_check",
+      u64::try_from(found.intention).unwrap_or(0),
+   )?;
    Ok(())
 }
 
@@ -393,6 +398,15 @@ pub struct Pool {
    end:      usize,
    slot:     usize,
    slot_end: usize,
+   sites:    Vec<SiteEntry>,
+}
+
+/// One hook's entry in the site table at the end of the pool.
+struct SiteEntry {
+   hash: u64,
+   site: usize,
+   slot: usize,
+   aux:  u64,
 }
 
 impl Pool {
@@ -435,6 +449,7 @@ impl Pool {
          end,
          slot,
          slot_end,
+         sites: Vec::new(),
       })
    }
 
@@ -444,7 +459,13 @@ impl Pool {
    ///
    /// Fails unless `site` starts a function, so a locator miss never patches
    /// blindly.
-   pub fn hook(&mut self, data: &mut [u8], site: usize) -> Result<Hook, Error> {
+   pub fn hook(
+      &mut self,
+      data: &mut [u8],
+      site: usize,
+      name: &str,
+      aux: u64,
+   ) -> Result<Hook, Error> {
       let (site_at, pool_at, stub, branch) = {
          let file = MachOFile::parse("PhoenixFatClient", data).map_err(Error::Elf)?;
          file
@@ -498,9 +519,48 @@ impl Pool {
          trampoline: self.at,
          slot:       self.slot,
       };
+      self.sites.push(SiteEntry {
+         hash: relocate::site_hash(name),
+         site,
+         slot: hook.slot,
+         aux,
+      });
       self.at = end;
       self.slot = slot_end;
       Ok(hook)
+   }
+
+   /// Writes the site table at the end of the padding: entries, then the
+   /// count and [`relocate::SITES_MAGIC`], so a runtime can read it back
+   /// without locating patched code.
+   pub fn finish(&mut self, data: &mut [u8]) -> Result<(), Error> {
+      let size = 16 + self.sites.len() * relocate::SITE_SIZE;
+      let start = self
+         .end
+         .checked_sub(size)
+         .ok_or_else(|| Error::Host("the site table does not fit".to_owned()))?;
+      if start < self.at {
+         return Err(Error::Host("the site table overlaps the stubs".to_owned()));
+      }
+      let file = MachOFile::parse("PhoenixFatClient", data).map_err(Error::Elf)?;
+      let at = file
+         .file_offset(start)
+         .ok_or_else(|| Error::Host(format!("{start:#x} has no file backing")))?;
+      let mut words = Vec::with_capacity(size / 8);
+      for site in &self.sites {
+         words.extend([
+            site.hash,
+            u64::try_from(site.site).unwrap_or(0),
+            u64::try_from(site.slot).unwrap_or(0),
+            site.aux,
+         ]);
+      }
+      words.push(u64::try_from(self.sites.len()).unwrap_or(0));
+      words.push(relocate::SITES_MAGIC);
+      for (word, chunk) in words.iter().zip(data[at..at + size].as_chunks_mut::<8>().0) {
+         chunk.copy_from_slice(&word.to_le_bytes());
+      }
+      Ok(())
    }
 }
 
@@ -624,7 +684,7 @@ mod tests {
          (site, file.image.read_u32(site).unwrap(), host_call)
       };
       let mut pool = Pool::new(&data).unwrap();
-      let hook = pool.hook(&mut data, site).unwrap();
+      let hook = pool.hook(&mut data, site, "test", 0).unwrap();
       let patched = MachOFile::parse("PhoenixFatClient", &data).unwrap();
       assert_eq!(
          patched.image.read_u32(site).unwrap(),
@@ -646,11 +706,11 @@ mod tests {
             .iter()
             .any(|segment| segment.writable && segment.contains(hook.slot))
       );
-      let second = pool.hook(&mut data, host_call).unwrap();
+      let second = pool.hook(&mut data, host_call, "second", 0).unwrap();
       assert!(second.trampoline >= hook.trampoline + expected.len() * 4);
       assert_eq!(second.slot, hook.slot + 8);
       // A site that starts no function is refused, not patched.
-      assert!(pool.hook(&mut data, site + 2).is_err());
+      assert!(pool.hook(&mut data, site + 2, "miss", 0).is_err());
    }
 
    /// `PHOENIX_FAT_CLIENT=<path to PhoenixFatClient> cargo test -p patcher -- --ignored`
@@ -679,6 +739,18 @@ mod tests {
             .iter()
             .any(|segment| segment.writable && segment.contains(slot))
       );
+      // The site table at the end of the padding names both hooks.
+      let end = file.payload_start();
+      let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+      assert_eq!(word(end - 8), relocate::SITES_MAGIC);
+      let count = usize::try_from(word(end - 16)).unwrap();
+      assert_eq!(count, 2);
+      let start = end - 16 - count * relocate::SITE_SIZE;
+      let hashes = (0..count)
+         .map(|index| word(start + index * relocate::SITE_SIZE))
+         .collect::<Vec<_>>();
+      assert!(hashes.contains(&relocate::site_hash("bridge_dispatch")));
+      assert!(hashes.contains(&relocate::site_hash("emoji_check")));
    }
 
    /// `PHOENIX_FAT_CLIENT=<path to PhoenixFatClient> cargo test -p patcher -- --ignored`
