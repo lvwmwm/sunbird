@@ -547,11 +547,13 @@ impl Pool {
          .file_offset(start)
          .ok_or_else(|| Error::Host(format!("{start:#x} has no file backing")))?;
       let mut words = Vec::with_capacity(size / 8);
+      // Addresses are stored from the padding's end, which the runtime knows,
+      // so the image's slide cancels.
       for site in &self.sites {
          words.extend([
             site.hash,
-            u64::try_from(site.site).unwrap_or(0),
-            u64::try_from(site.slot).unwrap_or(0),
+            u64::try_from(site.site.wrapping_sub(self.end)).unwrap_or(0),
+            u64::try_from(site.slot.wrapping_sub(self.end)).unwrap_or(0),
             site.aux,
          ]);
       }

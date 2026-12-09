@@ -124,7 +124,15 @@ fn read_sites() -> Option<HashMap<u64, Site>> {
       let (Ok(site), Ok(slot)) = (usize::try_from(site), usize::try_from(slot)) else {
          continue;
       };
-      sites.insert(hash, Site { site, slot, aux });
+      // Entries are offsets from the padding's end, which is `end` here.
+      sites.insert(
+         hash,
+         Site {
+            site: end.wrapping_add(site),
+            slot: end.wrapping_add(slot),
+            aux,
+         },
+      );
    }
    Some(sites)
 }
