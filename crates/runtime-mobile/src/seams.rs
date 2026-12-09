@@ -41,20 +41,29 @@ unsafe extern "C" {
    fn class_copyMethodList(class: Class, count: *mut u32) -> *mut Method;
    fn method_getName(method: Method) -> Sel;
    fn sel_getName(selector: Sel) -> *const c_char;
+   fn method_getImplementation(method: Method) -> usize;
    fn method_setImplementation(method: Method, imp: usize) -> usize;
 }
 
 /// The image every seam is taken from.
 const IMAGE: &str = "PhoenixFatClient";
 
-/// Phoenix's methods by `Class.selector`, filled once after the image loads.
-static SEAMS: OnceLock<Mutex<Vec<(String, usize)>>> = OnceLock::new();
+/// Phoenix's methods by `Class.selector` with the implementation each had
+/// when it was recorded, filled once after the image loads.
+static SEAMS: OnceLock<Mutex<Vec<(String, usize, usize)>>> = OnceLock::new();
 
 /// Records every method of Phoenix's ObjC classes, once.
 pub fn install() {
-   let seams = enumerate();
+   let seams = enumerate()
+      .into_iter()
+      .map(|(id, method)| {
+         // SAFETY: the method belongs to a live class in this process.
+         let original = unsafe { method_getImplementation(method as Method) };
+         (id, method, original)
+      })
+      .collect::<Vec<_>>();
    log::info!("seams: {} named ObjC methods in Phoenix", seams.len());
-   for (id, _) in seams.iter().take(8) {
+   for (id, ..) in seams.iter().take(8) {
       log::info!("seams: {id}");
    }
    let _ = SEAMS.set(Mutex::new(seams));
@@ -69,7 +78,7 @@ pub fn names() -> Vec<String> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .map(|(id, _)| id.clone())
+            .map(|(id, ..)| id.clone())
             .collect()
       })
       .unwrap_or_default()
@@ -79,9 +88,28 @@ pub fn names() -> Vec<String> {
 /// `None` when there is no such seam.
 pub fn replace(id: &str, imp: usize) -> Option<usize> {
    let seams = SEAMS.get()?.lock().ok()?;
-   let (_, method) = seams.iter().find(|(name, _)| name == id)?;
+   let (_, method, _) = seams.iter().find(|(name, ..)| name == id)?;
    // SAFETY: the method belongs to a live class in this process.
    Some(unsafe { method_setImplementation(*method as Method, imp) })
+}
+
+/// The implementation the seam `id` has now.
+pub fn at(id: &str) -> Option<usize> {
+   let seams = SEAMS.get()?.lock().ok()?;
+   let (_, method, _) = seams.iter().find(|(name, ..)| name == id)?;
+   // SAFETY: the method belongs to a live class in this process.
+   Some(unsafe { method_getImplementation(*method as Method) })
+}
+
+/// Puts the seam `id` back to the implementation it had when recorded,
+/// returning the one it had.
+pub fn restore(id: &str) -> Option<usize> {
+   let original = {
+      let seams = SEAMS.get()?.lock().ok()?;
+      let (_, _, original) = seams.iter().find(|(name, ..)| name == id)?;
+      *original
+   };
+   replace(id, original)
 }
 
 /// Adds `phoenix.seams` to the console prompt: every named method, and a
@@ -89,6 +117,14 @@ pub fn replace(id: &str, imp: usize) -> Option<usize> {
 pub fn add_console<'js>(ctx: &Ctx<'js>, phoenix: &Object<'js>) -> rquickjs::Result<()> {
    let seams = Object::new(ctx.clone())?;
    seams.set("list", Function::new(ctx.clone(), names)?)?;
+   seams.set(
+      "at",
+      Function::new(ctx.clone(), |id: String| at(&id).map(|imp| imp as u64))?,
+   )?;
+   seams.set(
+      "restore",
+      Function::new(ctx.clone(), |id: String| restore(&id).map(|imp| imp as u64))?,
+   )?;
    let local = ctx.clone();
    seams.set(
       "replace",
