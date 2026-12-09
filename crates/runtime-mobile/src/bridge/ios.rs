@@ -149,6 +149,7 @@ fn hook(image: &Image<'static>) -> Result<(), BridgeError> {
          Err(err) => log::warn!("bridge: {err}"),
       }
    }
+   crate::seams::install();
    Ok(())
 }
 

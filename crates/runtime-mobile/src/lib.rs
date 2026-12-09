@@ -22,6 +22,7 @@ mod js;
 #[cfg(any(target_os = "android", target_os = "ios"))] mod located;
 mod patches;
 mod picker;
+#[cfg(target_os = "ios")] mod seams;
 mod settings;
 mod socket;
 #[cfg(target_os = "android")] mod staff;

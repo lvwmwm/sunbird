@@ -1,0 +1,146 @@
+//! Named ObjC method seams in Phoenix's own image.
+//!
+//! The ObjC runtime keeps method tables in writable memory, so swapping an
+//! implementation is a data write: it works on a jailed device, where text
+//! cannot be patched. Each seam is addressed by `Class.selector`, the names
+//! already in the binary.
+
+use std::{
+   ffi::{
+      CStr,
+      c_char,
+      c_void,
+   },
+   ptr,
+   sync::{
+      Mutex,
+      OnceLock,
+      PoisonError,
+   },
+};
+
+/// An ObjC class object.
+type Class = *mut c_void;
+/// An ObjC method.
+type Method = *mut c_void;
+/// An ObjC selector.
+type Sel = *mut c_void;
+
+#[link(name = "objc")]
+unsafe extern "C" {
+   fn objc_getClassList(buffer: *mut Class, count: i32) -> i32;
+   fn class_getImageName(class: Class) -> *const c_char;
+   fn class_getName(class: Class) -> *const c_char;
+   fn class_copyMethodList(class: Class, count: *mut u32) -> *mut Method;
+   fn method_getName(method: Method) -> Sel;
+   fn sel_getName(selector: Sel) -> *const c_char;
+   fn method_setImplementation(method: Method, imp: usize) -> usize;
+}
+
+/// The image every seam is taken from.
+const IMAGE: &str = "PhoenixFatClient";
+
+/// Phoenix's methods by `Class.selector`, filled once after the image loads.
+static SEAMS: OnceLock<Mutex<Vec<(String, usize)>>> = OnceLock::new();
+
+/// Records every method of Phoenix's ObjC classes, once.
+pub fn install() {
+   let seams = enumerate();
+   log::info!("seams: {} named ObjC methods in Phoenix", seams.len());
+   for (id, _) in seams.iter().take(8) {
+      log::info!("seams: {id}");
+   }
+   let _ = SEAMS.set(Mutex::new(seams));
+}
+
+/// Every seam's id.
+pub fn names() -> Vec<String> {
+   SEAMS
+      .get()
+      .map(|seams| {
+         seams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect()
+      })
+      .unwrap_or_default()
+}
+
+/// Points the seam `id` at `imp`, returning the implementation it had, or
+/// `None` when there is no such seam.
+pub fn replace(id: &str, imp: usize) -> Option<usize> {
+   let seams = SEAMS.get()?.lock().ok()?;
+   let (_, method) = seams.iter().find(|(name, _)| name == id)?;
+   // SAFETY: the method belongs to a live class in this process.
+   Some(unsafe { method_setImplementation(*method as Method, imp) })
+}
+
+fn enumerate() -> Vec<(String, usize)> {
+   // SAFETY: a null buffer with no count only asks for the number.
+   let count = unsafe { objc_getClassList(ptr::null_mut(), 0) };
+   if count <= 0 {
+      return Vec::new();
+   }
+   // Classes can be registered meanwhile, so keep slack and clamp the result.
+   let mut classes = vec![ptr::null_mut(); usize::try_from(count).unwrap_or(0) + 64];
+   // SAFETY: the buffer holds at least `count` class pointers.
+   let count = unsafe {
+      objc_getClassList(
+         classes.as_mut_ptr(),
+         i32::try_from(classes.len()).unwrap_or(i32::MAX),
+      )
+   };
+   if count <= 0 {
+      return Vec::new();
+   }
+   classes.truncate(usize::try_from(count).unwrap_or(0));
+   let mut seams = Vec::new();
+   for class in classes {
+      if !in_image(class) {
+         continue;
+      }
+      // SAFETY: a class the runtime listed.
+      let name = unsafe { class_getName(class) };
+      if name.is_null() {
+         continue;
+      }
+      // SAFETY: a NUL-terminated name.
+      let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+      let mut count = 0u32;
+      // SAFETY: a class the runtime listed, and the array is freed below.
+      let methods = unsafe { class_copyMethodList(class, &raw mut count) };
+      if methods.is_null() {
+         continue;
+      }
+      for index in 0..count {
+         // SAFETY: index is below the count the runtime wrote.
+         let method = unsafe { *methods.add(usize::try_from(index).unwrap_or(0)) };
+         // SAFETY: a method from the list.
+         let selector = unsafe { sel_getName(method_getName(method)) };
+         if selector.is_null() {
+            continue;
+         }
+         // SAFETY: a NUL-terminated selector name.
+         let selector = unsafe { CStr::from_ptr(selector) }.to_string_lossy();
+         seams.push((format!("{name}.{selector}"), method as usize));
+      }
+      // SAFETY: class_copyMethodList returns a malloc'd array.
+      unsafe { libc::free(methods.cast()) };
+   }
+   seams
+}
+
+/// Whether the runtime says `class` comes from Phoenix's image.
+fn in_image(class: Class) -> bool {
+   // SAFETY: a class the runtime listed.
+   let name = unsafe { class_getImageName(class) };
+   if name.is_null() {
+      return false;
+   }
+   // SAFETY: a NUL-terminated path.
+   unsafe { CStr::from_ptr(name) }
+      .to_string_lossy()
+      .contains(IMAGE)
+}
