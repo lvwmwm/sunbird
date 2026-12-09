@@ -74,8 +74,6 @@ static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
 static HOST_CALL: OnceLock<HostCall> = OnceLock::new();
 /// The host callbacks' `data`, the first argument of every host call.
 static CALLBACKS: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-/// Handlers in the dispatch stubs the patcher left in the bridge.
-static HANDLERS: Mutex<Handlers> = Mutex::new(Handlers::new());
 /// View frames for the guest, each wrapped in a kind-4 batch.
 static INJECTED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 /// UI batches for the host, with their 4 zero bytes. The guest makes every UI
@@ -141,10 +139,7 @@ fn hook(image: &Image<'static>) -> Result<(), BridgeError> {
    if let Some(&original) = DISPATCH.get()
       && Handlers::slot(image, original as usize).is_some()
    {
-      let mut handlers = HANDLERS.lock().unwrap_or_else(PoisonError::into_inner);
-      // SAFETY: the stub calls the handler with its context ABI, and
-      // `observed` only reads it.
-      match unsafe { handlers.install(image, original as usize, observed) } {
+      match crate::seams::install_dispatch(image, original as usize, observed) {
          Ok(previous) => log::info!("bridge: dispatch handler over {previous:#x}"),
          Err(err) => log::warn!("bridge: {err}"),
       }

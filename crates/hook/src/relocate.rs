@@ -283,8 +283,9 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
       let target = pc + words.len() * 4;
       jump(&mut code, target, at).map_err(|()| Error::Branch { at, target })?;
    }
-   // The handler ran the replay: return its x0 to the caller.
+   // The handler ran the replay: return what it left in the context.
    let done_at = to + code.len() * 4;
+   code.push(0xA942_07E0); // ldp x0, x1, [sp, #32]
    code.push(ldr(30, 31, 16).ok_or(Error::Slot { at: to, slot })?); // lr
    code.push(ADD_SP_CONTEXT);
    code.push(RET);
@@ -698,7 +699,8 @@ mod tests {
       let replay = (replay_at - to) / 4;
       assert_eq!(code[replay], STP);
       assert_eq!(target_of(code[replay + 1], replay_at + 4), pc + 4);
-      // The done path returns to the caller.
+      // The done path returns the context's x0 to the caller.
+      assert_eq!(code[code.len() - 4], 0xA942_07E0); // ldp x0, x1, [sp, #32]
       assert_eq!(code[code.len() - 3], 0xF940_0BFE); // ldr x30, [sp, #16]
       assert_eq!(code[code.len() - 2], 0x9102_C3FF); // add sp, sp, #176
       assert_eq!(code[code.len() - 1], RET);

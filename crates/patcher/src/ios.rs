@@ -347,13 +347,15 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
    // through slots its constructor fills, so the framework must depend on it
    // even though the executable already loads it.
    load_weak(path, data, LOADER_PATH)?;
-   hook_bridge(path, data)?;
+   let mut pool = Pool::new(data)?;
+   hook_bridge(path, data, &mut pool)?;
+   hook_emoji(path, data, &mut pool)?;
    Ok(())
 }
 
 /// Points the bridge's dispatch entry at a stub in the pool, where the loader
 /// installs its handler at startup.
-fn hook_bridge(path: &str, data: &mut [u8]) -> Result<(), Error> {
+fn hook_bridge(path: &str, data: &mut [u8], pool: &mut Pool) -> Result<(), Error> {
    let site = {
       let file = MachOFile::parse(path, data).map_err(Error::Elf)?;
       let found = ios::bridge(&file.image).map_err(Error::Host)?;
@@ -361,7 +363,18 @@ fn hook_bridge(path: &str, data: &mut [u8]) -> Result<(), Error> {
          .read_usize(found.vtable + found.dispatch)
          .ok_or_else(|| Error::Host(format!("{path}: the dispatch slot is unmapped")))?
    };
-   let mut pool = Pool::new(data)?;
+   pool.hook(data, site)?;
+   Ok(())
+}
+
+/// Points the emoji check's entry at a stub in the pool, where the loader's
+/// handler decides what Phoenix reports.
+fn hook_emoji(path: &str, data: &mut [u8], pool: &mut Pool) -> Result<(), Error> {
+   let site = {
+      let file = MachOFile::parse(path, data).map_err(Error::Elf)?;
+      let ix = Index::new(&file.image, Isa::Aarch64);
+      locate::emoji_check(&ix).map_err(Error::Host)?.func
+   };
    pool.hook(data, site)?;
    Ok(())
 }

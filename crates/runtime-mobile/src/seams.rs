@@ -19,6 +19,13 @@ use std::{
    },
 };
 
+use phoenix_hook::{
+   dispatch::{
+      Dispatch,
+      Handler,
+   },
+   image::Image,
+};
 use rquickjs::{
    Ctx,
    Exception,
@@ -42,15 +49,39 @@ unsafe extern "C" {
    fn method_getName(method: Method) -> Sel;
    fn sel_getName(selector: Sel) -> *const c_char;
    fn method_getImplementation(method: Method) -> usize;
+   fn method_getTypeEncoding(method: Method) -> *const c_char;
    fn method_setImplementation(method: Method, imp: usize) -> usize;
 }
 
 /// The image every seam is taken from.
 const IMAGE: &str = "PhoenixFatClient";
 
-/// Phoenix's methods by `Class.selector` with the implementation each had
-/// when it was recorded, filled once after the image loads.
-static SEAMS: OnceLock<Mutex<Vec<(String, usize, usize)>>> = OnceLock::new();
+/// A recorded method.
+struct Seam {
+   method:   usize,
+   original: usize,
+   /// The ObjC type encoding, `v24@0:8@16` style.
+   types:    String,
+}
+
+/// Phoenix's methods by `Class.selector`, filled once after the image loads.
+static SEAMS: OnceLock<Mutex<Vec<(String, Seam)>>> = OnceLock::new();
+
+/// The dispatch stubs this process installed handlers in.
+static HANDLERS: Mutex<Dispatch> = Mutex::new(Dispatch::new());
+
+/// Installs `handler` in the dispatch stub at `site`, returning the one it
+/// held.
+pub fn install_dispatch(
+   image: &Image<'static>,
+   site: usize,
+   handler: Handler,
+) -> Result<usize, phoenix_hook::Error> {
+   let mut handlers = HANDLERS.lock().unwrap_or_else(PoisonError::into_inner);
+   // SAFETY: the stub calls the handler with its context ABI, and `handler`
+   // accepts it.
+   unsafe { handlers.install(image, site, handler) }
+}
 
 /// Records every method of Phoenix's ObjC classes, once.
 pub fn install() {
@@ -58,8 +89,21 @@ pub fn install() {
       .into_iter()
       .map(|(id, method)| {
          // SAFETY: the method belongs to a live class in this process.
-         let original = unsafe { method_getImplementation(method as Method) };
-         (id, method, original)
+         let method_ptr = method as Method;
+         let (original, types) = unsafe {
+            (
+               method_getImplementation(method_ptr),
+               CStr::from_ptr(method_getTypeEncoding(method_ptr)),
+            )
+         };
+         (
+            id,
+            Seam {
+               method,
+               original,
+               types: types.to_string_lossy().into_owned(),
+            },
+         )
       })
       .collect::<Vec<_>>();
    log::info!("seams: {} named ObjC methods in Phoenix", seams.len());
@@ -88,17 +132,23 @@ pub fn names() -> Vec<String> {
 /// `None` when there is no such seam.
 pub fn replace(id: &str, imp: usize) -> Option<usize> {
    let seams = SEAMS.get()?.lock().ok()?;
-   let (_, method, _) = seams.iter().find(|(name, ..)| name == id)?;
+   let (_, seam) = seams.iter().find(|(name, _)| name == id)?;
    // SAFETY: the method belongs to a live class in this process.
-   Some(unsafe { method_setImplementation(*method as Method, imp) })
+   Some(unsafe { method_setImplementation(seam.method as Method, imp) })
 }
 
 /// The implementation the seam `id` has now.
 pub fn at(id: &str) -> Option<usize> {
    let seams = SEAMS.get()?.lock().ok()?;
-   let (_, method, _) = seams.iter().find(|(name, ..)| name == id)?;
+   let (_, seam) = seams.iter().find(|(name, _)| name == id)?;
    // SAFETY: the method belongs to a live class in this process.
-   Some(unsafe { method_getImplementation(*method as Method) })
+   Some(unsafe { method_getImplementation(seam.method as Method) })
+}
+
+/// The ObjC type encoding of the seam `id`.
+pub fn types(id: &str) -> Option<String> {
+   let seams = SEAMS.get()?.lock().ok()?;
+   Some(seams.iter().find(|(name, _)| name == id)?.1.types.clone())
 }
 
 /// Puts the seam `id` back to the implementation it had when recorded,
@@ -106,8 +156,7 @@ pub fn at(id: &str) -> Option<usize> {
 pub fn restore(id: &str) -> Option<usize> {
    let original = {
       let seams = SEAMS.get()?.lock().ok()?;
-      let (_, _, original) = seams.iter().find(|(name, ..)| name == id)?;
-      *original
+      seams.iter().find(|(name, _)| name == id)?.1.original
    };
    replace(id, original)
 }
@@ -124,6 +173,10 @@ pub fn add_console<'js>(ctx: &Ctx<'js>, phoenix: &Object<'js>) -> rquickjs::Resu
    seams.set(
       "restore",
       Function::new(ctx.clone(), |id: String| restore(&id).map(|imp| imp as u64))?,
+   )?;
+   seams.set(
+      "type",
+      Function::new(ctx.clone(), |id: String| types(&id))?,
    )?;
    let local = ctx.clone();
    seams.set(
