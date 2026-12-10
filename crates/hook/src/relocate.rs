@@ -284,12 +284,13 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
    code.push(mov_reg(16, 0)); // mov x16, x0
    code.push(ldr(17, 16, 0).ok_or_else(fail)?); // nzcv
    code.push(MSR_NZCV);
-   for pair in 0..9u8 {
+   for pair in 0..8u8 {
       let offset = 32 + usize::from(pair) * 16;
       code.push(ldp_offset(pair * 2, pair * 2 + 1, 16, offset).ok_or_else(fail)?);
    }
-   code.push(ldr(17, 16, 160).ok_or_else(fail)?);
-   code.push(ldr(16, 16, 152).ok_or_else(fail)?);
+   // x16 is the base, so x17 and x16 load last, x16 through itself.
+   code.push(ldr(17, 16, 168).ok_or_else(fail)?);
+   code.push(ldr(16, 16, 160).ok_or_else(fail)?);
    let mut ended = false;
    for (index, &word) in words.iter().enumerate() {
       let from = pc + index * 4;
@@ -729,16 +730,18 @@ mod tests {
       assert_eq!(code[replay], mov_reg(16, 0));
       assert_eq!(code[replay + 1], ldr(17, 16, 0).unwrap());
       assert_eq!(code[replay + 2], MSR_NZCV);
-      for pair in 0..9u8 {
+      for pair in 0..8u8 {
          let offset = 32 + usize::from(pair) * 16;
          assert_eq!(
             code[replay + 3 + usize::from(pair)],
             ldp_offset(pair * 2, pair * 2 + 1, 16, offset).unwrap()
          );
       }
-      let stolen = replay + 14;
+      assert_eq!(code[replay + 11], ldr(17, 16, 168).unwrap());
+      assert_eq!(code[replay + 12], ldr(16, 16, 160).unwrap());
+      let stolen = replay + 13;
       assert_eq!(code[stolen], STP);
-      assert_eq!(target_of(code[stolen + 1], replay_at + 15 * 4), pc + 4);
+      assert_eq!(target_of(code[stolen + 1], to + (stolen + 1) * 4), pc + 4);
       // The done path returns the context's x0 to the caller.
       assert_eq!(&code[code.len() - 4..], &[
          ldp_offset(0, 1, 31, 32).unwrap(),
