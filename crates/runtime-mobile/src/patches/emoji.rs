@@ -159,19 +159,6 @@ mod check {
          Ordering,
       },
    };
-   #[cfg(target_os = "ios")]
-   use std::sync::atomic::AtomicUsize;
-   #[cfg(target_os = "ios")]
-   use phoenix_hook::{
-      dispatch::{
-         pop,
-         push,
-      },
-      relocate::{
-         Context,
-         Reply,
-      },
-   };
 
    use phoenix_hook::{
       Hook,
@@ -186,9 +173,6 @@ mod check {
    static UNLOCKED: AtomicBool = AtomicBool::new(false);
    /// The hook and `EmojiContext.intention`'s offset.
    static CHECK: OnceLock<Option<(Inline, usize)>> = OnceLock::new();
-   /// `EmojiContext.intention`'s offset when the dispatch stub is in use.
-   #[cfg(target_os = "ios")]
-   static INTENTION: AtomicUsize = AtomicUsize::new(0);
 
    pub fn install() {
       CHECK.get_or_init(hook_check);
@@ -196,20 +180,16 @@ mod check {
 
    pub fn unlock(on: bool) {
       UNLOCKED.store(on, Ordering::Release);
+      #[cfg(target_os = "ios")]
+      crate::seams::unlock_emoji(on);
    }
 
    fn hook_check() -> Option<(Inline, usize)> {
       let image = &phoenix_runtime::state()?.image;
       #[cfg(target_os = "ios")]
-      if let Some(found) = crate::seams::site("emoji_check") {
-         INTENTION.store(usize::try_from(found.aux).unwrap_or(0), Ordering::Release);
-         match crate::seams::install_dispatch(image, found.site, dispatched_enter, dispatched_leave) {
-            Ok(previous) => {
-               log::info!("emoji check: dispatch handler over {:#x}", previous[0]);
-               return None;
-            },
-            Err(err) => log::warn!("emoji check: {err}"),
-         }
+      if crate::seams::install_emoji_rule() {
+         log::info!("emoji check: the seam multiplexer owns the unlock");
+         return None;
       }
       let found = crate::located::get("emoji_check", image, true, phoenix_sigs::locate::emoji_check)
          .inspect_err(|err| log::warn!("emoji check: {err}, Nitro-locked emojis stay locked"))
@@ -231,38 +211,6 @@ mod check {
             log::warn!("emoji check: {err}");
             None
          },
-      }
-   }
-
-   /// Saves the entry context and asks for the original check to run.
-   #[cfg(target_os = "ios")]
-   extern "C" fn dispatched_enter(context: *mut Context) -> u64 {
-      // SAFETY: the stub passes a live context for this call.
-      push(unsafe { *context });
-      1
-   }
-
-   /// Rewrites the check's answer for the message box.
-   #[cfg(target_os = "ios")]
-   extern "C" fn dispatched_leave(reason: u64) -> Reply {
-      let context = pop();
-      let lr = context.map_or(0, |context| context.lr);
-      let reason = u8::try_from(reason & 0xFF).unwrap_or(0);
-      let mut result = reason;
-      if reason == PREMIUM_LOCKED && UNLOCKED.load(Ordering::Acquire) {
-         let intention_at = INTENTION.load(Ordering::Acquire);
-         if let Some(context) = context {
-            // SAFETY: Phoenix passes a live context, and the locator gave the
-            // intention byte's offset.
-            let intention = unsafe { *((context.x[1] as *const u8).add(intention_at)) };
-            if intention == CHAT {
-               result = USABLE;
-            }
-         }
-      }
-      Reply {
-         x0: u64::from(result),
-         lr,
       }
    }
 

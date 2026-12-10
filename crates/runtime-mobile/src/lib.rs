@@ -150,6 +150,8 @@ impl Platform for Mobile {
       js::messages::patch_api(ctx, plugin, permissions, api, messages)?;
       if permissions.allows(Permission::Hooks) {
          api.set("bridge", js::bridge::bridge_object(ctx)?)?;
+         #[cfg(target_os = "ios")]
+         api.set("seams", seams::seams_object(ctx)?)?;
       }
       Ok(())
    }
