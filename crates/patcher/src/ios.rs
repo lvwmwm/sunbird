@@ -215,6 +215,20 @@ const HEADER: usize = 32;
 /// `cmd`, `cmdsize`, the name's offset, timestamp and both versions.
 const DYLIB_COMMAND: u32 = 24;
 
+/// End of the load commands in the file, from the header's `sizeofcmds`.
+fn commands_end(data: &[u8]) -> Result<usize, Error> {
+   let size = data
+      .get(20..24)
+      .and_then(|word| <[u8; 4]>::try_from(word).ok())
+      .map(u32::from_le_bytes)
+      .ok_or_else(|| Error::Host("the Mach-O header is truncated".to_owned()))?;
+   let size = usize::try_from(size)
+      .map_err(|_| Error::Host("the load commands are too large".to_owned()))?;
+   HEADER
+      .checked_add(size)
+      .ok_or_else(|| Error::Host("the load commands are too large".to_owned()))
+}
+
 /// Adds an `LC_LOAD_WEAK_DYLIB` for `dylib` to a thin arm64 Mach-O, in the
 /// padding between its load commands and its first section. Weak, so a
 /// missing loader leaves Discord running without plugins. Does nothing when
@@ -436,11 +450,11 @@ pub struct Hook {
 /// Trampolines in the executable padding between an image's load commands
 /// and its first section, and their handler slots in its free writable space.
 pub struct Pool {
-   at:       usize,
-   end:      usize,
-   slot:     usize,
-   slot_end: usize,
-   sites:    Vec<SiteEntry>,
+   at:    usize,
+   end:   usize,
+   /// The free writable ranges still holding slots, the one in use first.
+   slots: Vec<Range<usize>>,
+   sites: Vec<SiteEntry>,
 }
 
 /// One hook's entry in the site table at the end of the pool.
@@ -458,17 +472,7 @@ impl Pool {
    /// padding from its start.
    pub fn new(data: &[u8]) -> Result<Self, Error> {
       let file = MachOFile::parse("PhoenixFatClient", data).map_err(Error::Elf)?;
-      let size = data
-         .get(20..24)
-         .and_then(|word| <[u8; 4]>::try_from(word).ok())
-         .map(u32::from_le_bytes)
-         .ok_or_else(|| Error::Host("the Mach-O header is truncated".to_owned()))?;
-      let header_end = 32usize
-         .checked_add(usize::try_from(size).map_err(|_| {
-            Error::Host("the load commands are too large".to_owned())
-         })?)
-         .ok_or_else(|| Error::Host("the load commands are too large".to_owned()))?
-         .next_multiple_of(4);
+      let header_end = commands_end(data)?.next_multiple_of(4);
       let payload = file.payload_start();
       let padding = data
          .get(header_end..payload)
@@ -488,19 +492,21 @@ impl Pool {
       let end = file
          .address(payload)
          .ok_or_else(|| Error::Host(format!("{payload:#x} is outside __TEXT")))?;
-      let (slot, slot_end) = file
+      let slots: Vec<_> = file
          .free()
          .iter()
-         .find_map(|&(addr, len)| {
+         .filter_map(|&(addr, len)| {
             let slot = addr.next_multiple_of(16);
-            (slot - addr + 16 <= len).then_some((slot, addr + len))
+            (slot - addr + 16 <= len).then_some(slot..addr + len)
          })
-         .ok_or_else(|| Error::Host("no free writable space for a slot".to_owned()))?;
+         .collect();
+      if slots.is_empty() {
+         return Err(Error::Host("no free writable space for a slot".to_owned()));
+      }
       Ok(Self {
          at,
          end,
-         slot,
-         slot_end,
+         slots,
          sites: Vec::new(),
       })
    }
@@ -518,8 +524,30 @@ impl Pool {
       name: &str,
       aux: u64,
    ) -> Result<Hook, Error> {
+      if self.sites.iter().any(|entry| entry.site == site) {
+         return Err(Error::Host(format!("{site:#x} is already hooked")));
+      }
+      let hash = relocate::site_hash(name);
+      if self.sites.iter().any(|entry| entry.hash == hash) {
+         return Err(Error::Host(format!("{name:?} is already hooked")));
+      }
+      let (range, slot) = self
+         .next_slot()
+         .ok_or_else(|| Error::Host("no room for another slot".to_owned()))?;
       let (site_at, pool_at, stub, branch) = {
          let file = MachOFile::parse("PhoenixFatClient", data).map_err(Error::Elf)?;
+         // A load command added after the pool was made would be overwritten
+         // by its first stub, so refuse rather than patch.
+         let commands = commands_end(data)?;
+         let commands_at = file
+            .address(commands)
+            .ok_or_else(|| Error::Host(format!("{commands:#x} is outside __TEXT")))?;
+         if commands_at > self.at {
+            return Err(Error::Host(format!(
+               "the load commands end at {commands_at:#x}, inside the pool at {:#x}",
+               self.at
+            )));
+         }
          file
             .image
             .functions()
@@ -530,7 +558,7 @@ impl Pool {
             .image
             .read_u32(site)
             .ok_or_else(|| Error::Host(format!("{site:#x} is unmapped")))?;
-         let stub = relocate::detour(&[word], site, self.at, self.slot)
+         let stub = relocate::detour(&[word], site, self.at, slot)
             .map_err(|err| Error::Host(err.to_string()))?;
          let branch = relocate::branch(site, self.at)
             .ok_or_else(|| Error::Host(format!("{site:#x} cannot reach {:#x}", self.at)))?;
@@ -550,13 +578,6 @@ impl Pool {
       if end > self.end {
          return Err(Error::Host(format!("no room for a {length}-byte stub")));
       }
-      let slot_end = self
-         .slot
-         .checked_add(16)
-         .ok_or_else(|| Error::Host("the slot overflows".to_owned()))?;
-      if slot_end > self.slot_end {
-         return Err(Error::Host("no room for another slot".to_owned()));
-      }
       data
          .get_mut(site_at..site_at + 4)
          .ok_or_else(|| Error::Host(format!("{site:#x} runs past the file")))?
@@ -569,17 +590,25 @@ impl Pool {
       }
       let hook = Hook {
          trampoline: self.at,
-         slot:       self.slot,
+         slot,
       };
       self.sites.push(SiteEntry {
-         hash: relocate::site_hash(name),
+         hash,
          site,
-         slot: hook.slot,
+         slot,
          aux,
       });
       self.at = end;
-      self.slot = slot_end;
+      self.slots[range].start = slot + 16;
       Ok(hook)
+   }
+
+   /// The next free slot and the range it comes from, without taking it.
+   fn next_slot(&self) -> Option<(usize, usize)> {
+      self.slots.iter().enumerate().find_map(|(range, slots)| {
+         let end = slots.start.checked_add(16)?;
+         (end <= slots.end).then_some((range, slots.start))
+      })
    }
 
    /// Writes the site table at the end of the padding: entries, then the
@@ -866,5 +895,375 @@ mod tests {
       // Already loaded: a second pass changes nothing.
       load_weak("PhoenixFatClient", &mut data, LOADER_PATH).unwrap();
       assert_eq!(count(&data), before_count + 1);
+   }
+
+   /// `__TEXT`'s link address, far from its file offset 0.
+   const TEXT: usize = 0x1_0000_0000;
+   /// Zero bytes between the load commands and the first section.
+   const PADDING: usize = 0x1000;
+   /// Size of `__text`.
+   const TEXT_SIZE: usize = 0x100;
+   /// `__AUTH_CONST`'s file bytes and its zero-fill tail.
+   const AUTH_FILE: usize = 0x20;
+   const AUTH_VM: usize = 0x60;
+   /// `__DATA`'s section bytes and its zero-fill tail.
+   const DATA_FILE: usize = 0x20;
+   const DATA_VM: usize = 0x100;
+   /// Function starts inside `__text`, from its first byte.
+   const SITES: [usize; 3] = [0x10, 0x30, 0x50];
+   /// `nop`, which a trampoline can replay anywhere.
+   const NOP: u32 = 0xD503_201F;
+
+   fn word(out: &mut Vec<u8>, value: u32) {
+      out.extend_from_slice(&value.to_le_bytes());
+   }
+
+   fn long(out: &mut Vec<u8>, value: usize) {
+      out.extend_from_slice(&u64::try_from(value).unwrap().to_le_bytes());
+   }
+
+   fn fixed(out: &mut Vec<u8>, name: &str) {
+      let mut field = [0; 16];
+      field[..name.len()].copy_from_slice(name.as_bytes());
+      out.extend_from_slice(&field);
+   }
+
+   struct Section {
+      name:   &'static str,
+      addr:   usize,
+      size:   usize,
+      offset: usize,
+      flags:  u32,
+   }
+
+   struct Segment {
+      name:     &'static str,
+      vmaddr:   usize,
+      vmsize:   usize,
+      fileoff:  usize,
+      filesize: usize,
+      prot:     u32,
+      sections: Vec<Section>,
+   }
+
+   fn segment(out: &mut Vec<u8>, segment: &Segment) {
+      word(out, LC_SEGMENT_64);
+      word(out, u32::try_from(72 + segment.sections.len() * 80).unwrap());
+      fixed(out, segment.name);
+      long(out, segment.vmaddr);
+      long(out, segment.vmsize);
+      long(out, segment.fileoff);
+      long(out, segment.filesize);
+      word(out, segment.prot);
+      word(out, segment.prot);
+      word(out, u32::try_from(segment.sections.len()).unwrap());
+      word(out, 0);
+      for section in &segment.sections {
+         fixed(out, section.name);
+         fixed(out, segment.name);
+         long(out, section.addr);
+         long(out, section.size);
+         word(out, u32::try_from(section.offset).unwrap());
+         word(out, 0);
+         word(out, 0);
+         word(out, 0);
+         word(out, section.flags);
+         word(out, 0);
+         word(out, 0);
+         word(out, 0);
+      }
+   }
+
+   /// ULEB128 deltas of [`SITES`] from `__TEXT`'s vmaddr, then the zero that
+   /// ends the list.
+   fn function_starts(payload: usize) -> Vec<u8> {
+      let mut out = Vec::new();
+      let mut last = 0;
+      for site in SITES {
+         let at = payload + site;
+         let mut delta = at - last;
+         last = at;
+         loop {
+            let byte = u8::try_from(delta & 0x7F).unwrap();
+            delta >>= 7;
+            if delta == 0 {
+               out.push(byte);
+               break;
+            }
+            out.push(byte | 0x80);
+         }
+      }
+      out.push(0);
+      out
+   }
+
+   /// A thin arm64 Mach-O built in memory, hostile to what the pool assumes:
+   /// `__TEXT` is not mapped at its file offset, `__AUTH_CONST` is the first
+   /// writable segment and has a zero-fill tail, and three functions are named
+   /// by `LC_FUNCTION_STARTS`.
+   struct Fixture {
+      data:       Vec<u8>,
+      /// End of the load commands, where the header padding starts.
+      header_end: usize,
+      /// First section offset, where the header padding ends.
+      payload:    usize,
+      /// `__AUTH_CONST`'s link-address range.
+      auth:       Range<usize>,
+      /// `__DATA`'s link-address range.
+      writable:   Range<usize>,
+      /// End of `__DATA`'s section, where its zero-fill tail starts.
+      used:       usize,
+      sites:      [usize; 3],
+   }
+
+   impl Fixture {
+      fn new() -> Self {
+         const COMMANDS: usize = (72 + 80) + 72 + (72 + 80) + 72 + 16;
+         let header_end = HEADER + COMMANDS;
+         let payload = header_end + PADDING;
+         let text_end = payload + TEXT_SIZE;
+         let auth_off = text_end;
+         let data_off = auth_off + AUTH_FILE;
+         let link_off = data_off + DATA_FILE;
+         let total = link_off + 8;
+         let auth = TEXT + 0x2000;
+         let writable = TEXT + 0x4000;
+         let starts = function_starts(payload);
+
+         let mut out = Vec::with_capacity(total);
+         word(&mut out, MH_MAGIC_64);
+         word(&mut out, 0x0100_000C); // CPU_TYPE_ARM64
+         word(&mut out, 0);
+         word(&mut out, 6); // MH_DYLIB
+         word(&mut out, 5); // load commands
+         word(&mut out, u32::try_from(COMMANDS).unwrap());
+         word(&mut out, 0);
+         word(&mut out, 0);
+         segment(&mut out, &Segment {
+            name:     "__TEXT",
+            vmaddr:   TEXT,
+            vmsize:   0x2000,
+            fileoff:  0,
+            filesize: text_end,
+            prot:     5,
+            sections: vec![Section {
+               name:   "__text",
+               addr:   TEXT + payload,
+               size:   TEXT_SIZE,
+               offset: payload,
+               flags:  0x8000_0400,
+            }],
+         });
+         segment(&mut out, &Segment {
+            name:     "__AUTH_CONST",
+            vmaddr:   auth,
+            vmsize:   AUTH_VM,
+            fileoff:  auth_off,
+            filesize: AUTH_FILE,
+            prot:     3,
+            sections: Vec::new(),
+         });
+         segment(&mut out, &Segment {
+            name:     "__DATA",
+            vmaddr:   writable,
+            vmsize:   DATA_VM,
+            fileoff:  data_off,
+            filesize: DATA_FILE,
+            prot:     3,
+            sections: vec![Section {
+               name:   "__data",
+               addr:   writable,
+               size:   DATA_FILE,
+               offset: data_off,
+               flags:  0,
+            }],
+         });
+         segment(&mut out, &Segment {
+            name:     "__LINKEDIT",
+            vmaddr:   TEXT + 0x5000,
+            vmsize:   8,
+            fileoff:  link_off,
+            filesize: 8,
+            prot:     1,
+            sections: Vec::new(),
+         });
+         word(&mut out, 0x26); // LC_FUNCTION_STARTS
+         word(&mut out, 16);
+         word(&mut out, u32::try_from(link_off).unwrap());
+         word(&mut out, u32::try_from(starts.len()).unwrap());
+
+         assert_eq!(out.len(), header_end);
+         out.resize(payload + TEXT_SIZE, 0);
+         for site in SITES {
+            let at = payload + site;
+            out[at..at + 4].copy_from_slice(&NOP.to_le_bytes());
+         }
+         out.resize(auth_off + AUTH_FILE, 0xA5);
+         out.resize(total, 0);
+         out[link_off..link_off + starts.len()].copy_from_slice(&starts);
+
+         Self {
+            data: out,
+            header_end,
+            payload,
+            auth: auth..auth + AUTH_VM,
+            writable: writable..writable + DATA_VM,
+            used: writable + DATA_FILE,
+            sites: SITES.map(|site| TEXT + payload + site),
+         }
+      }
+   }
+
+   #[test]
+   fn pool_addresses_are_link_addresses() {
+      let mut fixture = Fixture::new();
+      let mut pool = Pool::new(&fixture.data).unwrap();
+      let site = fixture.sites[0];
+      let stolen = MachOFile::parse("test", &fixture.data)
+         .unwrap()
+         .image
+         .read_u32(site)
+         .unwrap();
+      let hook = pool.hook(&mut fixture.data, site, "first", 0).unwrap();
+      // The stub is in the padding, addressed above __TEXT's vmaddr.
+      assert!(hook.trampoline >= TEXT + fixture.header_end);
+      assert!(hook.trampoline < TEXT + fixture.payload);
+
+      let file = MachOFile::parse("test", &fixture.data).unwrap();
+      let pool_at = file.file_offset(hook.trampoline).unwrap();
+      assert_eq!(pool_at, hook.trampoline - TEXT);
+      assert_ne!(pool_at, hook.trampoline);
+      // The veneer at the site decodes to the stub.
+      let site_at = file.file_offset(site).unwrap();
+      let veneer = u32::from_le_bytes(fixture.data[site_at..site_at + 4].try_into().unwrap());
+      assert_eq!(relocate::entry(veneer, site), Some(hook.trampoline));
+      // The stub's words sit at the file offset, not the link address.
+      let expected = relocate::detour(&[stolen], site, hook.trampoline, hook.slot).unwrap();
+      let wrote = (0..expected.len())
+         .map(|index| {
+            let at = pool_at + index * 4;
+            u32::from_le_bytes(fixture.data[at..at + 4].try_into().unwrap())
+         })
+         .collect::<Vec<_>>();
+      assert_eq!(wrote, expected);
+   }
+
+   #[test]
+   fn handler_slot_lands_in_data_not_auth_const() {
+      let mut fixture = Fixture::new();
+      let mut pool = Pool::new(&fixture.data).unwrap();
+      let hook = pool.hook(&mut fixture.data, fixture.sites[0], "first", 0).unwrap();
+      assert!(
+         !fixture.auth.contains(&hook.slot),
+         "slot {:#x} landed in __AUTH_CONST",
+         hook.slot
+      );
+      assert!(
+         fixture.writable.contains(&hook.slot),
+         "slot {:#x} is not in __DATA",
+         hook.slot
+      );
+      assert!(
+         hook.slot >= fixture.used,
+         "slot {:#x} is not in the zero-fill tail",
+         hook.slot
+      );
+      assert_eq!(hook.slot % 16, 0);
+   }
+
+   #[test]
+   fn two_hooks_get_distinct_stubs_and_slots() {
+      let mut fixture = Fixture::new();
+      let mut pool = Pool::new(&fixture.data).unwrap();
+      let first = pool.hook(&mut fixture.data, fixture.sites[0], "first", 0).unwrap();
+      let second = pool.hook(&mut fixture.data, fixture.sites[1], "second", 0).unwrap();
+      assert!(second.trampoline > first.trampoline);
+      assert_eq!(second.slot, first.slot + 16);
+      // Refusals leave the image untouched.
+      let before = fixture.data.clone();
+      assert!(pool.hook(&mut fixture.data, fixture.sites[0], "third", 0).is_err());
+      assert!(pool.hook(&mut fixture.data, fixture.sites[2], "first", 0).is_err());
+      assert!(pool.hook(&mut fixture.data, fixture.sites[2] + 2, "miss", 0).is_err());
+      assert_eq!(fixture.data, before);
+   }
+
+   #[test]
+   fn a_full_slot_range_moves_to_the_next() {
+      let mut pool = Pool {
+         at: 0x1000,
+         end: 0x2000,
+         slots: vec![0x4000..0x4010, 0x5000..0x5010],
+         sites: Vec::new(),
+      };
+      assert_eq!(pool.next_slot(), Some((0, 0x4000)));
+      pool.slots[0].start = 0x4010;
+      assert_eq!(pool.next_slot(), Some((1, 0x5000)));
+   }
+
+   #[test]
+   fn finish_writes_the_site_table() {
+      let mut fixture = Fixture::new();
+      let mut pool = Pool::new(&fixture.data).unwrap();
+      let first = pool.hook(&mut fixture.data, fixture.sites[0], "first", 7).unwrap();
+      let second = pool.hook(&mut fixture.data, fixture.sites[1], "second", 9).unwrap();
+      pool.finish(&mut fixture.data).unwrap();
+
+      let end = fixture.payload;
+      let base = TEXT + end;
+      let word = |at: usize| u64::from_le_bytes(fixture.data[at..at + 8].try_into().unwrap());
+      assert_eq!(word(end - 8), relocate::SITES_MAGIC);
+      let count = usize::try_from(word(end - 16)).unwrap();
+      assert_eq!(count, 2);
+      let start = end - 16 - count * relocate::SITE_SIZE;
+      let entry = |index: usize| {
+         let at = start + index * relocate::SITE_SIZE;
+         [word(at), word(at + 8), word(at + 16), word(at + 24)]
+      };
+      let offset = |value: u64| usize::try_from(value).unwrap();
+      let first_entry = entry(0);
+      assert_eq!(first_entry[0], relocate::site_hash("first"));
+      assert_eq!(base.wrapping_add(offset(first_entry[1])), fixture.sites[0]);
+      assert_eq!(base.wrapping_add(offset(first_entry[2])), first.slot);
+      assert_eq!(first_entry[3], 7);
+      let second_entry = entry(1);
+      assert_eq!(second_entry[0], relocate::site_hash("second"));
+      assert_eq!(base.wrapping_add(offset(second_entry[1])), fixture.sites[1]);
+      assert_eq!(base.wrapping_add(offset(second_entry[2])), second.slot);
+      assert_eq!(second_entry[3], 9);
+   }
+
+   #[test]
+   fn load_weak_after_pool_new_is_refused() {
+      let mut fixture = Fixture::new();
+      let mut pool = Pool::new(&fixture.data).unwrap();
+      load_weak("test", &mut fixture.data, LOADER_PATH).unwrap();
+      let before = fixture.data.clone();
+      assert!(pool.hook(&mut fixture.data, fixture.sites[0], "first", 0).is_err());
+      assert_eq!(fixture.data, before);
+   }
+
+   #[test]
+   fn load_weak_refuses_malformed_headers() {
+      let header = |count: u32, size: u32| {
+         let mut data = Vec::new();
+         word(&mut data, MH_MAGIC_64);
+         word(&mut data, 0x0100_000C); // CPU_TYPE_ARM64
+         word(&mut data, 0);
+         word(&mut data, 6); // MH_DYLIB
+         word(&mut data, count);
+         word(&mut data, size);
+         word(&mut data, 0);
+         word(&mut data, 0);
+         data
+      };
+      // A command whose cmdsize is zero would spin the walk.
+      let mut zero = header(1, 8);
+      word(&mut zero, LC_SEGMENT_64);
+      word(&mut zero, 0);
+      assert!(load_weak("test", &mut zero, LOADER_PATH).is_err());
+      // sizeofcmds that wraps `32 + size` on a 32-bit usize.
+      let mut wrap = header(1, u32::MAX);
+      wrap.resize(HEADER + 8, 0);
+      assert!(load_weak("test", &mut wrap, LOADER_PATH).is_err());
    }
 }
