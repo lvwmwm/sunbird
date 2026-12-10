@@ -19,6 +19,7 @@ pub mod dispatch;
 pub mod image;
 pub mod pattern;
 pub mod relocate;
+pub mod rules;
 pub mod seams;
 pub mod sorted;
 // macOS builds it on arm64 too, so sigscan reads x86 Desktop builds there and
