@@ -14,6 +14,7 @@ pub mod index;
 pub mod layout;
 pub mod ios;
 #[cfg(feature = "file")] pub mod objc;
+#[cfg(feature = "file")] pub mod swift;
 pub mod locate;
 pub mod registry;
 

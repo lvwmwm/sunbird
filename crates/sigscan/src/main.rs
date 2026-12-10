@@ -50,6 +50,7 @@ use phoenix_sigs::{
    file::{
       BinaryFile,
       Machine,
+      MachOFile,
       Section,
    },
    index::{
@@ -68,7 +69,7 @@ use phoenix_sigs::{
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
                      main.jsbundle> [check | strings <text> | refs <addr> [end] | dis <addr> \
                      [count] | explain <addr> | objc | ops <addr> [count] | relocate | seams | \
-                     source <path suffix>]";
+                     swift | source <path suffix>]";
 
 #[expect(
    clippy::too_many_lines,
@@ -134,6 +135,12 @@ fn main() -> misstep::Result<()> {
          };
          seams(image, sections);
          Ok(())
+      },
+      Some("swift") => {
+         let BinaryFile::MachO(file) = &parsed else {
+            return Err(misstep::Report::msg("swift needs a Mach-O file"));
+         };
+         swift(file)
       },
       Some("objc") if image.pointer_width == 8 => {
          let methods = match &parsed {
@@ -290,6 +297,78 @@ fn seams(image: &Image<'_>, sections: &[Section]) {
    for (length, count) in lengths.into_iter().take(8) {
       println!("  {count:>6} tables of {length}");
    }
+}
+
+/// Counts the Swift types a Mach-O image names, the ones with the most
+/// metadata or method-list entries, and how many tables of code pointers that
+/// follow a data pointer are named by them.
+fn swift(file: &MachOFile<'_>) -> misstep::Result<()> {
+   let types = phoenix_sigs::swift::types(file).map_err(misstep::Report::msg)?;
+   let metadata = types.iter().map(|type_| type_.metadata.len()).sum::<usize>();
+   let methods = types.iter().map(|type_| type_.methods).sum::<usize>();
+   println!(
+      "{} types, {metadata} metadata objects, {methods} method-list entries",
+      types.len()
+   );
+   let bare = types.iter().filter(|type_| type_.metadata.is_empty()).count();
+   let listed = types.iter().filter(|type_| type_.methods > 0).count();
+   println!("  {bare} with no metadata, {listed} with method-list tables");
+
+   let mut ranked = types.iter().collect::<Vec<_>>();
+   ranked.sort_unstable_by(|a, b| {
+      b.entries()
+         .cmp(&a.entries())
+         .then(b.metadata.len().cmp(&a.metadata.len()))
+         .then(b.methods.cmp(&a.methods))
+         .then(a.name.cmp(&b.name))
+   });
+   let most = ranked.first().map_or(0, |type_| type_.entries());
+   let tied = ranked.iter().filter(|type_| type_.entries() == most).count();
+   println!("  {tied} tie at {most} entries");
+   for type_ in ranked.into_iter().take(10) {
+      let first = type_
+         .metadata
+         .first()
+         .map_or_else(|| "none".to_owned(), |at| format!("{at:#x}"));
+      println!(
+         "  {:<64} {:>3} metadata, {:>4} methods, descriptor {:#x}, first {first}",
+         type_.name,
+         type_.metadata.len(),
+         type_.methods,
+         type_.descriptor,
+      );
+   }
+
+   let named = types
+      .iter()
+      .flat_map(|type_| std::iter::once(type_.descriptor).chain(type_.metadata.iter().copied()))
+      .collect::<BTreeSet<_>>();
+   let mut tables = 0;
+   let mut resolved = 0;
+   for table in phoenix_hook::seams::tables(&file.image) {
+      let Some(pointer) = table
+         .at
+         .checked_sub(8)
+         .and_then(|before| file.image.read_usize(before))
+      else {
+         continue;
+      };
+      let in_section = file.sections().iter().any(|section| {
+         section
+            .addr
+            .checked_add(section.size)
+            .is_some_and(|end| (section.addr..end).contains(&pointer))
+      });
+      if !in_section {
+         continue;
+      }
+      tables += 1;
+      if named.contains(&pointer) {
+         resolved += 1;
+      }
+   }
+   println!("{resolved} of {tables} metadata-header tables named");
+   Ok(())
 }
 
 /// What a one-instruction trampoline would steal from every function the
