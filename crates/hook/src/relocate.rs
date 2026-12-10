@@ -797,4 +797,257 @@ mod tests {
       assert_eq!(offset_of!(Context, x), 32);
       assert_eq!(size_of::<Context>(), 176);
    }
+
+   /// The stub ABI, executed rather than inspected: every path runs on a
+   /// small `AArch64` interpreter over mock memory, and every register, SP, LR
+   /// and NZCV is compared with what the ABI promises.
+   #[test]
+   fn the_stub_round_trips_through_a_context() {
+      for mode in [Mode::Empty, Mode::Clobber, Mode::Done] {
+         let mut machine = Machine::new();
+         let (site, stub_at, slot, handler, caller) =
+            (0x1000, 0x2000, 0x3000, 0x4000, 0x5000);
+         let stolen = 0xD100_83FF; // sub sp, sp, #0x20
+         let code = stub(
+            &[stolen],
+            usize::try_from(site).unwrap(),
+            usize::try_from(stub_at).unwrap(),
+            usize::try_from(slot).unwrap(),
+         )
+         .unwrap();
+         machine.load(stub_at, &code);
+         machine.write(slot, 8, if mode == Mode::Empty { 0 } else { handler });
+         machine.sp = 0x8000;
+         machine.x[30] = caller;
+         for (reg, value) in machine.x.iter_mut().enumerate().take(18) {
+            *value = 0x1111_0000 + reg as u64;
+         }
+         machine.nzcv = 0xA000_0000;
+         machine.pc = stub_at;
+         machine.mode = mode;
+         machine.run(handler, if mode == Mode::Done { caller } else { site + 4 });
+         match mode {
+            Mode::Done => {
+               assert_eq!(machine.pc, caller, "returned to the caller");
+               assert_eq!(machine.sp, 0x8000, "context frame freed");
+               assert_eq!(machine.x[0], 0x1234, "the handler's value");
+            },
+            Mode::Empty | Mode::Clobber => {
+               assert_eq!(machine.pc, site + 4, "continued past the site");
+               assert_eq!(machine.sp, 0x8000 - 0x20, "only the stolen effect");
+               for (reg, value) in machine.x.iter().enumerate().take(18) {
+                  assert_eq!(*value, 0x1111_0000 + reg as u64, "x{reg}");
+               }
+               assert_eq!(machine.x[30], caller);
+               assert_eq!(machine.nzcv, 0xA000_0000);
+            },
+         }
+      }
+   }
+
+   #[derive(Clone, Copy, PartialEq, Eq)]
+   enum Mode {
+      /// The slot holds no handler.
+      Empty,
+      /// The handler clobbers every caller-saved register and returns.
+      Clobber,
+      /// The handler leaves a result and sets done.
+      Done,
+   }
+
+   /// Just enough `AArch64` to run a dispatch stub.
+   struct Machine {
+      x:       [u64; 31],
+      sp:      u64,
+      pc:      u64,
+      nzcv:    u64,
+      memory:  Vec<u8>,
+      mode:    Mode,
+   }
+
+   impl Machine {
+      fn new() -> Self {
+         Self {
+            x:      [0; 31],
+            sp:     0,
+            pc:     0,
+            nzcv:   0,
+            memory: vec![0; 0x10000],
+            mode:   Mode::Empty,
+         }
+      }
+
+      fn load(&mut self, at: u64, code: &[u32]) {
+         for (index, word) in code.iter().enumerate() {
+            self.write(at + index as u64 * 4, 4, u64::from(*word));
+         }
+      }
+
+      fn read(&self, at: u64, size: usize) -> u64 {
+         let at = usize::try_from(at).unwrap();
+         let mut bytes = [0u8; 8];
+         bytes[..size].copy_from_slice(&self.memory[at..at + size]);
+         u64::from_le_bytes(bytes)
+      }
+
+      fn write(&mut self, at: u64, size: usize, value: u64) {
+         let at = usize::try_from(at).unwrap();
+         self.memory[at..at + size].copy_from_slice(&value.to_le_bytes()[..size]);
+      }
+
+      fn reg(&self, reg: u32) -> u64 {
+         if reg == 31 { 0 } else { self.x[reg as usize] }
+      }
+
+      fn sp_or_reg(&self, reg: u32) -> u64 {
+         if reg == 31 { self.sp } else { self.x[reg as usize] }
+      }
+
+      fn set_reg(&mut self, reg: u32, value: u64) {
+         if reg != 31 {
+            self.x[reg as usize] = value;
+         }
+      }
+
+      fn set_sp_or_reg(&mut self, reg: u32, value: u64) {
+         if reg == 31 {
+            self.sp = value;
+         } else {
+            self.x[reg as usize] = value;
+         }
+      }
+
+      /// Runs until it reaches `until`.
+      fn run(&mut self, handler: u64, until: u64) {
+         for _ in 0..1000 {
+            if self.pc == handler {
+               if self.mode == Mode::Done {
+                  let context = self.x[0];
+                  self.write(context + 24, 8, 1); // done
+                  self.write(context + 32, 8, 0x1234); // x0
+               }
+               if self.mode != Mode::Empty {
+                  for (reg, value) in self.x.iter_mut().enumerate().take(18) {
+                     *value = 0xDEAD_0000 + reg as u64;
+                  }
+               }
+               self.pc = self.x[30];
+               continue;
+            }
+            if self.pc == until {
+               return;
+            }
+            self.step();
+         }
+         panic!("the stub did not finish: pc {:#x}", self.pc);
+      }
+
+      #[expect(clippy::too_many_lines, reason = "one arm per instruction the stub uses")]
+      fn step(&mut self) {
+         let word = u32::try_from(self.read(self.pc, 4)).unwrap();
+         let next = self.pc + 4;
+         let rd = word & 0x1F;
+         let rn = (word >> 5) & 0x1F;
+         let rm = (word >> 16) & 0x1F;
+         let wide = word >> 31 == 1;
+         let signed = |value: u64, bits: u32| -> i64 {
+            let shift = 64 - bits;
+            (value << shift).cast_signed() >> shift
+         };
+         self.pc = next;
+         match word {
+            0xD503_201F => {}, // nop
+            0xD65F_03C0 => self.pc = self.x[30], // ret
+            _ if word & 0xFFC0_0000 == 0xA980_0000 => { // stp pre-index
+               let offset = signed(u64::from((word >> 15) & 0x7F), 7) * 8;
+               let at = self.sp.wrapping_add_signed(offset);
+               self.write(at, 8, self.reg(rd));
+               self.write(at + 8, 8, self.reg((word >> 10) & 0x1F));
+               self.sp = at;
+            },
+            _ if word & 0xFFC0_0000 == 0xA940_0000 => { // ldp offset
+               let offset = signed(u64::from((word >> 15) & 0x7F), 7) * 8;
+               let at = self.sp_or_reg(rn).wrapping_add_signed(offset);
+               let (first, second) = (self.read(at, 8), self.read(at + 8, 8));
+               self.set_reg(rd, first);
+               self.set_reg((word >> 10) & 0x1F, second);
+            },
+            _ if word & 0xFFE0_0C00 == 0xF800_0C00 => { // str pre-index
+               let offset = signed(u64::from((word >> 12) & 0x1FF), 9);
+               let at = self.sp.wrapping_add_signed(offset);
+               self.write(at, 8, self.reg(rd));
+               self.sp = at;
+            },
+            _ if word & 0xFFC0_0000 == 0xF900_0000 => { // str offset
+               let at = self.sp_or_reg(rn) + u64::from((word >> 10) & 0xFFF) * 8;
+               self.write(at, 8, self.reg(rd));
+            },
+            _ if word & 0xFFC0_0000 == 0xF940_0000 => { // ldr offset
+               let at = self.sp_or_reg(rn) + u64::from((word >> 10) & 0xFFF) * 8;
+               let value = self.read(at, 8);
+               self.set_reg(rd, value);
+            },
+            _ if word & 0xFFFF_FFE0 == 0xD53B_4200 => { // mrs nzcv
+               self.set_reg(rd, self.nzcv);
+            },
+            _ if word & 0xFFFF_FFE0 == 0xD51B_4200 => { // msr nzcv
+               self.nzcv = self.reg(rd) & 0xF000_0000;
+            },
+            _ if word & 0x7F80_0000 == 0x5280_0000 => { // movz
+               let shift = (word >> 21) & 3;
+               let value = u64::from((word >> 5) & 0xFFFF) << (shift * 16);
+               self.set_reg(rd, if wide { value } else { value & 0xFFFF_FFFF });
+            },
+            _ if word & 0x7F80_0000 == 0x7280_0000 => { // movk
+               let shift = (word >> 21) & 3;
+               let mask = 0xFFFF_u64 << (shift * 16);
+               let value = (self.reg(rd) & !mask)
+                  | (u64::from((word >> 5) & 0xFFFF) << (shift * 16));
+               self.set_reg(rd, if wide { value } else { value & 0xFFFF_FFFF });
+            },
+            _ if word & 0x7FE0_FFE0 == 0x2A00_03E0 => { // orr rd, zr, rm: mov
+               let value = self.reg(rm);
+               self.set_reg(rd, if wide { value } else { value & 0xFFFF_FFFF });
+            },
+            _ if word & 0x1F00_0000 == 0x1100_0000 => { // add/sub immediate
+               let shift = (word >> 22) & 1;
+               let immediate = u64::from((word >> 10) & 0xFFF) << (shift * 12);
+               let value = if word & 0x4000_0000 == 0 {
+                  self.sp_or_reg(rn).wrapping_add(immediate)
+               } else {
+                  self.sp_or_reg(rn).wrapping_sub(immediate)
+               };
+               self.set_sp_or_reg(rd, value);
+            },
+            _ if word & 0x9F00_0000 == 0x9000_0000 => { // adrp
+               let immediate = (u64::from((word >> 5) & 0x7_FFFF) << 2) | u64::from((word >> 29) & 3);
+               let page = self.pc.wrapping_sub(4) & !0xFFF;
+               let at = page.wrapping_add_signed(signed(immediate, 21) << 12);
+               self.set_reg(rd, at);
+            },
+            _ if word & 0x9F00_0000 == 0x1000_0000 => { // adr
+               let immediate = (u64::from((word >> 5) & 0x7_FFFF) << 2) | u64::from((word >> 29) & 3);
+               let at = (self.pc - 4).wrapping_add_signed(signed(immediate, 21));
+               self.set_reg(rd, at);
+            },
+            _ if word & 0x7E00_0000 == 0x3400_0000 => { // cbz/cbnz
+               let value = if wide { self.reg(rd) } else { self.reg(rd) & 0xFFFF_FFFF };
+               let nonzero = (word >> 24) & 1 == 1;
+               if (value != 0) == nonzero {
+                  self.pc = (self.pc - 4)
+                     .wrapping_add_signed(signed(u64::from((word >> 5) & 0x7FFFF), 19) * 4);
+               }
+            },
+            _ if word & 0xFFFF_FC1F == 0xD63F_0000 => { // blr
+               self.x[30] = next;
+               self.pc = self.reg(rn);
+            },
+            _ if word & 0xFC00_0000 == 0x1400_0000 => { // b
+               self.pc = (self.pc - 4)
+                  .wrapping_add_signed(signed(u64::from(word & 0x3FF_FFFF), 26) * 4);
+            },
+            other => panic!("unhandled {other:#010x} at {:#x}", next - 4),
+         }
+      }
+   }
 }
