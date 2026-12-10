@@ -10,6 +10,7 @@ use std::{
 
 use phoenix_hook::relocate;
 use phoenix_sigs::{
+   Found,
    PLUGIN_BUNDLE,
    file::MachOFile,
    index::{
@@ -403,41 +404,70 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
    // through slots its constructor fills, so the framework must depend on it
    // even though the executable already loads it.
    load_weak(path, data, LOADER_PATH)?;
-   let mut pool = Pool::new(data)?;
-   hook_bridge(path, data, &mut pool)?;
-   hook_emoji(path, data, &mut pool)?;
+   // One index serves every seam, and the pool every stub and the table.
+   let located = {
+      let file = MachOFile::parse(path, data).map_err(Error::Elf)?;
+      let ix = Index::new(&file.image, Isa::Aarch64);
+      SEAMS
+         .iter()
+         .map(|seam| {
+            (seam.locate)(&ix)
+               .map(|located| (seam.name, located))
+               .map_err(|err| Error::Host(format!("{path}: {err}")))
+         })
+         .collect::<Result<Vec<_>, Error>>()?
+   };
+   let mut pool = Pool::new(data, SEAMS.len())?;
+   for (name, located) in located {
+      pool.hook(data, located.site, name, located.aux)?;
+   }
    pool.finish(data)
 }
 
-/// Points the bridge's dispatch entry at a stub in the pool, where the loader
-/// installs its handler at startup.
-fn hook_bridge(path: &str, data: &mut [u8], pool: &mut Pool) -> Result<(), Error> {
-   let site = {
-      let file = MachOFile::parse(path, data).map_err(Error::Elf)?;
-      let found = ios::bridge(&file.image).map_err(Error::Host)?;
-      file.image
-         .read_usize(found.vtable + found.dispatch)
-         .ok_or_else(|| Error::Host(format!("{path}: the dispatch slot is unmapped")))?
-   };
-   pool.hook(data, site, "bridge_dispatch", 0)?;
-   Ok(())
+/// One seam the framework patch hooks: its name in the site table and how to
+/// find it.
+struct Seam {
+   /// The name the runtime looks the site up by.
+   name:   &'static str,
+   /// The function to hook and the word its entry stores beside it.
+   locate: fn(&Index<'_>) -> Found<Located>,
 }
 
-/// Points the emoji check's entry at a stub in the pool, where the loader's
-/// handler decides what Phoenix reports.
-fn hook_emoji(path: &str, data: &mut [u8], pool: &mut Pool) -> Result<(), Error> {
-   let found = {
-      let file = MachOFile::parse(path, data).map_err(Error::Elf)?;
-      let ix = Index::new(&file.image, Isa::Aarch64);
-      locate::emoji_check(&ix).map_err(Error::Host)?
-   };
-   pool.hook(
-      data,
-      found.func,
-      "emoji_check",
-      u64::try_from(found.intention).unwrap_or(0),
-   )?;
-   Ok(())
+/// A located seam: the function to hook and the word its table entry keeps.
+struct Located {
+   site: usize,
+   aux:  u64,
+}
+
+/// The seams, in the order the site table lists them.
+const SEAMS: [Seam; 2] = [
+   Seam {
+      name:   "bridge_dispatch",
+      locate: bridge_dispatch,
+   },
+   Seam {
+      name:   "emoji_check",
+      locate: emoji_check,
+   },
+];
+
+/// The bridge's dispatch slot, where the loader installs its handler.
+fn bridge_dispatch(ix: &Index<'_>) -> Found<Located> {
+   let found = ios::bridge(ix.image)?;
+   let site = ix
+      .image
+      .read_usize(found.vtable + found.dispatch)
+      .ok_or("the dispatch slot is unmapped")?;
+   Ok(Located { site, aux: 0 })
+}
+
+/// The emoji check's entry, which the loader's handler decides from.
+fn emoji_check(ix: &Index<'_>) -> Found<Located> {
+   let found = locate::emoji_check(ix)?;
+   Ok(Located {
+      site: found.func,
+      aux:  u64::try_from(found.intention).unwrap_or(0),
+   })
 }
 
 /// Where a hook put its trampoline and the slot that holds its handler.
@@ -449,12 +479,18 @@ pub struct Hook {
 
 /// Trampolines in the executable padding between an image's load commands
 /// and its first section, and their handler slots in its free writable space.
+///
+/// The padding is the pool's only stub region: `PhoenixFatClient` has about
+/// 100 KB of it and a stub is a few hundred bytes, so a second executable
+/// region buys nothing yet. Slots need writable space, which `free` supplies.
 pub struct Pool {
-   at:    usize,
-   end:   usize,
+   at:       usize,
+   end:      usize,
+   /// Bytes at the end of the padding kept for the site table.
+   reserved: usize,
    /// The free writable ranges still holding slots, the one in use first.
-   slots: Vec<Range<usize>>,
-   sites: Vec<SiteEntry>,
+   slots:    Vec<Range<usize>>,
+   sites:    Vec<SiteEntry>,
 }
 
 /// One hook's entry in the site table at the end of the pool.
@@ -465,12 +501,21 @@ struct SiteEntry {
    aux:  u64,
 }
 
+/// Bytes the site table takes for `sites` entries: the entries, then the
+/// count and [`relocate::SITES_MAGIC`].
+fn table_size(sites: usize) -> Option<usize> {
+   sites
+      .checked_mul(relocate::SITE_SIZE)?
+      .checked_add(16)
+}
+
 impl Pool {
-   /// The padding and free writable space of `data`, which must still be zero.
+   /// The padding and free writable space of `data`, which must still be zero,
+   /// keeping room at the end of the padding for a `sites`-entry site table.
    ///
    /// Create it after every load-command edit, since those grow into the
    /// padding from its start.
-   pub fn new(data: &[u8]) -> Result<Self, Error> {
+   pub fn new(data: &[u8], sites: usize) -> Result<Self, Error> {
       let file = MachOFile::parse("PhoenixFatClient", data).map_err(Error::Elf)?;
       let header_end = commands_end(data)?.next_multiple_of(4);
       let payload = file.payload_start();
@@ -492,6 +537,13 @@ impl Pool {
       let end = file
          .address(payload)
          .ok_or_else(|| Error::Host(format!("{payload:#x} is outside __TEXT")))?;
+      let reserved = table_size(sites)
+         .ok_or_else(|| Error::Host("the site table overflows".to_owned()))?;
+      if end.checked_sub(reserved).is_none_or(|limit| limit < at) {
+         return Err(Error::Host(format!(
+            "the padding cannot hold a {sites}-entry site table"
+         )));
+      }
       let slots: Vec<_> = file
          .free()
          .iter()
@@ -506,6 +558,7 @@ impl Pool {
       Ok(Self {
          at,
          end,
+         reserved,
          slots,
          sites: Vec::new(),
       })
@@ -575,8 +628,18 @@ impl Pool {
          .at
          .checked_add(length)
          .ok_or_else(|| Error::Host("the stub overflows".to_owned()))?;
-      if end > self.end {
-         return Err(Error::Host(format!("no room for a {length}-byte stub")));
+      // The table grows with every hook, so the stub must leave it room too.
+      let table = table_size(self.sites.len() + 1)
+         .ok_or_else(|| Error::Host("the site table overflows".to_owned()))?
+         .max(self.reserved);
+      let limit = self
+         .end
+         .checked_sub(table)
+         .ok_or_else(|| Error::Host("the site table does not fit".to_owned()))?;
+      if end > limit {
+         return Err(Error::Host(format!(
+            "no room for a {length}-byte stub beside the site table"
+         )));
       }
       data
          .get_mut(site_at..site_at + 4)
@@ -615,7 +678,8 @@ impl Pool {
    /// count and [`relocate::SITES_MAGIC`], so a runtime can read it back
    /// without locating patched code.
    pub fn finish(self, data: &mut [u8]) -> Result<(), Error> {
-      let size = 16 + self.sites.len() * relocate::SITE_SIZE;
+      let size = table_size(self.sites.len())
+         .ok_or_else(|| Error::Host("the site table does not fit".to_owned()))?;
       let start = self
          .end
          .checked_sub(size)
@@ -804,7 +868,7 @@ mod tests {
             .unwrap();
          (site, file.image.read_u32(site).unwrap(), host_call)
       };
-      let mut pool = Pool::new(&data).unwrap();
+      let mut pool = Pool::new(&data, 2).unwrap();
       let hook = pool.hook(&mut data, site, "test", 0).unwrap();
       let patched = MachOFile::parse("PhoenixFatClient", &data).unwrap();
       assert_eq!(
@@ -1117,7 +1181,7 @@ mod tests {
    #[test]
    fn pool_addresses_are_link_addresses() {
       let mut fixture = Fixture::new();
-      let mut pool = Pool::new(&fixture.data).unwrap();
+      let mut pool = Pool::new(&fixture.data, 1).unwrap();
       let site = fixture.sites[0];
       let stolen = MachOFile::parse("test", &fixture.data)
          .unwrap()
@@ -1151,7 +1215,7 @@ mod tests {
    #[test]
    fn handler_slot_lands_in_data_not_auth_const() {
       let mut fixture = Fixture::new();
-      let mut pool = Pool::new(&fixture.data).unwrap();
+      let mut pool = Pool::new(&fixture.data, 1).unwrap();
       let hook = pool.hook(&mut fixture.data, fixture.sites[0], "first", 0).unwrap();
       assert!(
          !fixture.auth.contains(&hook.slot),
@@ -1174,7 +1238,7 @@ mod tests {
    #[test]
    fn two_hooks_get_distinct_stubs_and_slots() {
       let mut fixture = Fixture::new();
-      let mut pool = Pool::new(&fixture.data).unwrap();
+      let mut pool = Pool::new(&fixture.data, 2).unwrap();
       let first = pool.hook(&mut fixture.data, fixture.sites[0], "first", 0).unwrap();
       let second = pool.hook(&mut fixture.data, fixture.sites[1], "second", 0).unwrap();
       assert!(second.trampoline > first.trampoline);
@@ -1192,6 +1256,7 @@ mod tests {
       let mut pool = Pool {
          at: 0x1000,
          end: 0x2000,
+         reserved: 0,
          slots: vec![0x4000..0x4010, 0x5000..0x5010],
          sites: Vec::new(),
       };
@@ -1201,9 +1266,50 @@ mod tests {
    }
 
    #[test]
+   fn new_refuses_a_site_table_larger_than_the_padding() {
+      let fixture = Fixture::new();
+      assert!(Pool::new(&fixture.data, 1).is_ok());
+      // One entry per padding byte cannot fit its own table.
+      assert!(Pool::new(&fixture.data, PADDING).is_err());
+   }
+
+   #[test]
+   fn a_stub_leaves_room_for_its_site_table() {
+      let mut fixture = Fixture::new();
+      let site = fixture.sites[0];
+      let slot = fixture.writable.start;
+      let stolen = MachOFile::parse("test", &fixture.data)
+         .unwrap()
+         .image
+         .read_u32(site)
+         .unwrap();
+      let end = TEXT + fixture.payload;
+      let stub = relocate::detour(&[stolen], site, end - 0x200, slot)
+         .unwrap()
+         .len()
+         * 4;
+      let table = 16 + relocate::SITE_SIZE;
+      let mut pool = Pool {
+         at: end - (stub + table - 4),
+         end,
+         reserved: 0,
+         slots: std::iter::once(slot..fixture.writable.end).collect(),
+         sites: Vec::new(),
+      };
+      // Room for the stub, but four bytes short of its table entry.
+      let before = fixture.data.clone();
+      assert!(pool.hook(&mut fixture.data, site, "first", 0).is_err());
+      assert_eq!(fixture.data, before);
+      // With those four bytes it hooks, and the table fits after it.
+      pool.at -= 4;
+      assert!(pool.hook(&mut fixture.data, site, "first", 0).is_ok());
+      pool.finish(&mut fixture.data).unwrap();
+   }
+
+   #[test]
    fn finish_writes_the_site_table() {
       let mut fixture = Fixture::new();
-      let mut pool = Pool::new(&fixture.data).unwrap();
+      let mut pool = Pool::new(&fixture.data, 2).unwrap();
       let first = pool.hook(&mut fixture.data, fixture.sites[0], "first", 7).unwrap();
       let second = pool.hook(&mut fixture.data, fixture.sites[1], "second", 9).unwrap();
       pool.finish(&mut fixture.data).unwrap();
@@ -1235,7 +1341,7 @@ mod tests {
    #[test]
    fn load_weak_after_pool_new_is_refused() {
       let mut fixture = Fixture::new();
-      let mut pool = Pool::new(&fixture.data).unwrap();
+      let mut pool = Pool::new(&fixture.data, 1).unwrap();
       load_weak("test", &mut fixture.data, LOADER_PATH).unwrap();
       let before = fixture.data.clone();
       assert!(pool.hook(&mut fixture.data, fixture.sites[0], "first", 0).is_err());
