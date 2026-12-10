@@ -1064,6 +1064,8 @@ declare namespace Phoenix {
     readonly bridge: Bridge;
     /// The plugin's own native library. Present with `native` once the user accepted it.
     readonly native?: Native;
+    /// Named runtime seams in Phoenix's own code. Present with `hooks` on iOS.
+    readonly seams?: Seams;
     /// `.theme.css` themes on Desktop Phoenix.
     readonly themes?: Themes;
     /// Spotify behaviors to turn off, on Desktop Phoenix.
@@ -1172,6 +1174,41 @@ declare namespace Phoenix {
   /// start on, while its plugin stays on, it runs from Sunbird's constructor before Discord's own
   /// code, and the first `load` of such a library asks the user to restart.
   /// On Desktop the debug console's inspection methods (`strings`, `read`, `dis`, ...) are here too.
+  /// A field of a seam's register context, `x0` to `x17`, or the flags, the
+  /// site, the link register and the stack pointer.
+  type SeamField =
+    | "x0" | "x1" | "x2" | "x3" | "x4" | "x5" | "x6" | "x7"
+    | "x8" | "x9" | "x10" | "x11" | "x12" | "x13" | "x14" | "x15"
+    | "x16" | "x17"
+    | "nzcv" | "site" | "lr" | "sp";
+
+  /// A declarative override of one seam. Rules run in registration order,
+  /// their writes accumulate, and the first answer ends the call.
+  interface SeamRule {
+    /// Field values that must all hold for the rule to apply.
+    when?: Record<SeamField, number | string> | [SeamField, number | string][];
+    /// Fields to write when it applies.
+    write?: Record<SeamField, number | string> | [SeamField, number | string][];
+    /// Skips the original call.
+    skip?: boolean;
+    /// What `x0` returns when skipping.
+    answer?: number | string;
+  }
+
+  /// Named places in Phoenix's code where a plugin may read or change a call.
+  /// Values above 2^53 are passed as strings to stay exact.
+  interface Seams {
+    /// Every seam this build exposes, like `"emoji_check"` or `"Class.method:"`.
+    list(): string[];
+    /// The seam's type: an ObjC type encoding for a method, `"site"` for a
+    /// patched function, null for an unknown id.
+    type(id: string): string | null;
+    /// Registers `rule` on the seam and returns its id for `unwhen`.
+    when(id: string, rule: SeamRule): number;
+    /// Removes a rule.
+    unwhen(id: string, rule: number): void;
+  }
+
   interface Native {
     /// Downloads the library for this platform from `url` (https) unless a copy is saved, checks
     /// its SHA-256 against `sha256`, loads it and runs its `init`. Resolves to its id.
