@@ -161,6 +161,17 @@ mod check {
    };
    #[cfg(target_os = "ios")]
    use std::sync::atomic::AtomicUsize;
+   #[cfg(target_os = "ios")]
+   use phoenix_hook::{
+      dispatch::{
+         pop,
+         push,
+      },
+      relocate::{
+         Context,
+         Reply,
+      },
+   };
 
    use phoenix_hook::{
       Hook,
@@ -192,7 +203,7 @@ mod check {
       #[cfg(target_os = "ios")]
       if let Some(found) = crate::seams::site("emoji_check") {
          INTENTION.store(usize::try_from(found.aux).unwrap_or(0), Ordering::Release);
-         match crate::seams::install_dispatch(image, found.site, dispatched) {
+         match crate::seams::install_dispatch(image, found.site, dispatched_enter, dispatched_leave) {
             Ok(previous) => {
                log::info!("emoji check: dispatch handler over {previous:#x}");
                return None;
@@ -223,27 +234,36 @@ mod check {
       }
    }
 
-   /// Runs the original check through the replay, then applies the unlock.
+   /// Saves the entry context and asks for the original check to run.
    #[cfg(target_os = "ios")]
-   extern "C" fn dispatched(context: *mut phoenix_hook::relocate::Context, replay: usize) {
-      // SAFETY: the stub passes a live context, and the replay restores its
-      // registers before running the check.
-      let context = unsafe { &mut *context };
-      let original: extern "C" fn(*mut phoenix_hook::relocate::Context) -> u8 =
-         unsafe { std::mem::transmute(replay) };
-      let reason = original(context);
+   extern "C" fn dispatched_enter(context: *mut Context) -> u64 {
+      // SAFETY: the stub passes a live context for this call.
+      push(unsafe { *context });
+      1
+   }
+
+   /// Rewrites the check's answer for the message box.
+   #[cfg(target_os = "ios")]
+   extern "C" fn dispatched_leave(reason: u64) -> Reply {
+      let context = pop();
+      let lr = context.map_or(0, |context| context.lr);
+      let reason = u8::try_from(reason & 0xFF).unwrap_or(0);
       let mut result = reason;
       if reason == PREMIUM_LOCKED && UNLOCKED.load(Ordering::Acquire) {
          let intention_at = INTENTION.load(Ordering::Acquire);
-         // SAFETY: Phoenix passes a live context, and the locator gave the
-         // intention byte's offset.
-         let intention = unsafe { *((context.x[1] as *const u8).add(intention_at)) };
-         if intention == CHAT {
-            result = USABLE;
+         if let Some(context) = context {
+            // SAFETY: Phoenix passes a live context, and the locator gave the
+            // intention byte's offset.
+            let intention = unsafe { *((context.x[1] as *const u8).add(intention_at)) };
+            if intention == CHAT {
+               result = USABLE;
+            }
          }
       }
-      context.x[0] = u64::from(result);
-      context.done = 1;
+      Reply {
+         x0: u64::from(result),
+         lr,
+      }
    }
 
    extern "C" fn unavailable_reason(emoji: *const u8, context: *const u8) -> u8 {

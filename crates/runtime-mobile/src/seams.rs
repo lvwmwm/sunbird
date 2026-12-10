@@ -23,7 +23,8 @@ use std::{
 use phoenix_hook::{
    dispatch::{
       Dispatch,
-      Handler,
+      Enter,
+      Leave,
    },
    image::Image,
 };
@@ -145,12 +146,13 @@ static HANDLERS: Mutex<Dispatch> = Mutex::new(Dispatch::new());
 pub fn install_dispatch(
    image: &Image<'static>,
    site: usize,
-   handler: Handler,
-) -> Result<usize, phoenix_hook::Error> {
+   enter: Enter,
+   leave: Leave,
+) -> Result<[usize; 2], phoenix_hook::Error> {
    let mut handlers = HANDLERS.lock().unwrap_or_else(PoisonError::into_inner);
-   // SAFETY: the stub calls the handler with its context ABI, and `handler`
-   // accepts it.
-   unsafe { handlers.install(image, site, handler) }
+   // SAFETY: the stub calls the handlers with its context ABI, and both
+   // accept it.
+   unsafe { handlers.install(image, site, enter, leave) }
 }
 
 /// Records every method of Phoenix's ObjC classes, once.

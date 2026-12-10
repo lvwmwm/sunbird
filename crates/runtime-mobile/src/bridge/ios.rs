@@ -33,9 +33,16 @@ use std::{
 };
 
 use phoenix_hook::{
-   dispatch::Dispatch as Handlers,
+   dispatch::{
+      Dispatch as Handlers,
+      pop,
+      push,
+   },
    image::Image,
-   relocate::Context,
+   relocate::{
+      Context,
+      Reply,
+   },
 };
 use phoenix_sigs::ios;
 use phoenix_wire::{
@@ -100,19 +107,25 @@ pub fn start(image: &Image<'static>) {
    }
 }
 
-/// Logs the first dispatch that passes the stub, to prove the chain.
-extern "C" fn observed(context: *mut Context, _replay: usize) {
+/// Asks for the original to run, logging the first dispatch.
+extern "C" fn observed_enter(context: *mut Context) -> u64 {
    static ONCE: AtomicBool = AtomicBool::new(false);
-   if ONCE.swap(true, Ordering::Relaxed) {
-      return;
-   }
    // SAFETY: the stub passes a live context for this call.
-   let context = unsafe { &*context };
-   log::info!(
-      "bridge: dispatch stub at {:#x} saw x0 {:#x}",
-      context.site,
-      context.x[0]
-   );
+   let context = unsafe { *context };
+   if !ONCE.swap(true, Ordering::Relaxed) {
+      log::info!(
+         "bridge: dispatch stub at {:#x} saw x0 {:#x}",
+         context.site, context.x[0]
+      );
+   }
+   push(context);
+   1
+}
+
+/// Hands the original's value and the caller's return address back.
+extern "C" fn observed_leave(value: u64) -> Reply {
+   let lr = pop().map_or(0, |context| context.lr);
+   Reply { x0: value, lr }
 }
 
 fn hook(image: &Image<'static>) -> Result<(), BridgeError> {
@@ -139,8 +152,8 @@ fn hook(image: &Image<'static>) -> Result<(), BridgeError> {
    if let Some(&original) = DISPATCH.get()
       && Handlers::slot(image, original as usize).is_some()
    {
-      match crate::seams::install_dispatch(image, original as usize, observed) {
-         Ok(previous) => log::info!("bridge: dispatch handler over {previous:#x}"),
+      match crate::seams::install_dispatch(image, original as usize, observed_enter, observed_leave) {
+         Ok(previous) => log::info!("bridge: dispatch handler over {:#x}", previous[0]),
          Err(err) => log::warn!("bridge: {err}"),
       }
    }

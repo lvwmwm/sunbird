@@ -1,9 +1,14 @@
 //! Runtime handlers in the dispatch stubs a patcher left in an image.
 //!
-//! A stub at a function entry saves the caller-saved registers, loads its
-//! handler from a slot, calls it with a [`Context`], and then replays the
-//! stolen instruction. The handler runs in ordinary Rust and may change any
-//! field of the context before the replay.
+//! A stub at a function entry saves the caller-saved registers and calls an
+//! enter handler. If it asks for it, the original runs on the entry's own
+//! stack, and as it returns a leave handler gets its value and hands back the
+//! caller's. Everything a handler does is ordinary Rust.
+
+use std::cell::{
+   Cell,
+   RefCell,
+};
 
 use crate::{
    Error,
@@ -11,18 +16,64 @@ use crate::{
    relocate::{
       self,
       Context,
+      Reply,
    },
 };
 
-/// A handler the stub calls with the entry registers and the replay address.
-pub type Handler = extern "C" fn(*mut Context, usize);
+/// A handler the stub calls on entry. A nonzero return runs the original.
+pub type Enter = extern "C" fn(*mut Context) -> u64;
+
+/// A handler the stub reaches as the original returns, with its value in
+/// `x0`. It returns the caller's `x0` and return address.
+pub type Leave = extern "C" fn(u64) -> Reply;
 
 /// The longest stub read to find its slot.
 const MAX_STUB: usize = 48;
 
+/// Nesting levels a leave handler can find a context in.
+const DEPTH: usize = 32;
+
+const EMPTY: Context = Context {
+   nzcv: 0,
+   site: 0,
+   lr:   0,
+   sp:   0,
+   x:    [0; 18],
+};
+
+thread_local! {
+   /// The contexts of calls whose original is running, by nesting level.
+   static SAVED: RefCell<[Context; DEPTH]> = const { RefCell::new([EMPTY; DEPTH]) };
+   static LEVEL: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Saves `context` for the leave handler of this call.
+///
+/// An enter handler that returns zero must not call it, since the stub runs
+/// no leave handler then.
+pub fn push(context: Context) {
+   let at = LEVEL.with(Cell::get);
+   if at >= DEPTH {
+      return;
+   }
+   SAVED.with(|saved| {
+      if let Ok(mut saved) = saved.try_borrow_mut() {
+         saved[at] = context;
+      }
+   });
+   LEVEL.with(|level| level.set(at + 1));
+}
+
+/// The context the matching enter handler saved, if any.
+pub fn pop() -> Option<Context> {
+   let at = LEVEL.with(Cell::get).checked_sub(1)?;
+   LEVEL.with(|level| level.set(at));
+   SAVED.with(|saved| saved.try_borrow().ok().map(|saved| saved[at]))
+}
+
 struct Installed {
    slot:     usize,
-   previous: usize,
+   previous: [usize; 2],
 }
 
 /// The handlers this process installed, so they can be put back.
@@ -39,7 +90,8 @@ impl Dispatch {
       }
    }
 
-   /// The handler slot the stub at `site` loads, if its entry was veneered.
+   /// The enter handler's slot in the stub at `site`, if its entry was
+   /// veneered. The leave handler sits in the next word.
    #[must_use]
    pub fn slot(image: &Image<'_>, site: usize) -> Option<usize> {
       let stub_at = relocate::entry(image.read_u32(site)?, site)?;
@@ -49,36 +101,48 @@ impl Dispatch {
       relocate::slot(&stub, stub_at)
    }
 
-   /// Points the stub at `site` to `handler`, returning the handler it held.
+   /// Points the stub at `site` to `enter` and `leave`, returning the handlers
+   /// it held.
    ///
    /// # Safety
    ///
-   /// The slot's handler must accept the stub's [`Context`] ABI, and code that
-   /// calls the stub must accept the handler's side effects.
+   /// The handlers must accept the stub's [`Context`] ABI, and code that
+   /// calls the stub must accept their side effects.
    pub unsafe fn install(
       &mut self,
       image: &Image<'static>,
       site: usize,
-      handler: Handler,
-   ) -> Result<usize, Error> {
+      enter: Enter,
+      leave: Leave,
+   ) -> Result<[usize; 2], Error> {
       let slot = Self::slot(image, site).ok_or(Error::NoDispatch { addr: site })?;
-      // SAFETY: forwarded from the caller, and the slot is a word the stub
-      // reads as its handler.
-      let previous = unsafe { image.swap_words(&[(slot, handler as usize)])? };
-      let previous = previous.first().copied().unwrap_or_default();
+      // SAFETY: forwarded from the caller, and the pair is what the stub
+      // reads as its handlers.
+      let previous =
+         unsafe { image.swap_words(&[(slot, enter as usize), (slot + 8, leave as usize)])? };
+      let previous = [
+         previous.first().copied().unwrap_or_default(),
+         previous.get(1).copied().unwrap_or_default(),
+      ];
       self.installed.push(Installed { slot, previous });
       Ok(previous)
    }
 
-   /// Puts every installed handler back, newest first.
+   /// Puts every installed handler pair back, newest first.
    ///
    /// # Safety
    ///
    /// As for [`Dispatch::install`], with the handlers that were there before.
    pub unsafe fn restore(&mut self, image: &Image<'static>) -> Result<(), Error> {
-      while let Some(installed) = self.installed.pop() {
-         // SAFETY: forwarded from the caller, with the value the slot held.
-         unsafe { image.swap_words(&[(installed.slot, installed.previous)])? };
+      while let Some(installed) = self.installed.last() {
+         // SAFETY: forwarded from the caller, with the values the slots held.
+         unsafe {
+            image.swap_words(&[
+               (installed.slot, installed.previous[0]),
+               (installed.slot + 8, installed.previous[1]),
+            ])?;
+         }
+         self.installed.pop();
       }
       Ok(())
    }
@@ -90,7 +154,10 @@ mod tests {
 
    use super::{
       Dispatch,
-      Handler,
+      Enter,
+      Leave,
+      pop,
+      push,
    };
    use crate::{
       image::{
@@ -102,22 +169,32 @@ mod tests {
       relocate::{
          self,
          Context,
+         Reply,
       },
    };
 
-   extern "C" fn handler(_: *mut Context, _: usize) {}
+   const NOP: u32 = 0xD503_201F;
+
+   extern "C" fn enter(_: *mut Context) -> u64 {
+      1
+   }
+
+   extern "C" fn leave(value: u64) -> Reply {
+      Reply { x0: value, lr: 0 }
+   }
 
    #[test]
    fn installs_and_restores_a_handler() {
       let bytes: &'static mut [u8] = Box::leak(vec![0u8; 0x1000].into_boxed_slice());
       let base = bytes.as_ptr() as usize;
-      let (site, stub_at, slot) = (base + 0x100, base + 0x200, base + 0x400);
+      let site = (base + 0x100).next_multiple_of(4);
+      let stub_at = (base + 0x200).next_multiple_of(4);
+      let slot = (base + 0x400).next_multiple_of(16);
       let entry = relocate::branch(site, stub_at).unwrap();
-      bytes[0x100..0x104].copy_from_slice(&entry.to_le_bytes());
-      let code = relocate::stub(&[0xD503_201F], site, stub_at, slot).unwrap();
+      bytes[site - base..][..4].copy_from_slice(&entry.to_le_bytes());
+      let code = relocate::detour(&[NOP], site, stub_at, slot).unwrap();
       for (index, word) in code.iter().enumerate() {
-         let at = 0x200 + index * 4;
-         bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+         bytes[stub_at - base + index * 4..][..4].copy_from_slice(&word.to_le_bytes());
       }
       let image = Image {
          path: String::new(),
@@ -136,21 +213,35 @@ mod tests {
          function_starts: None,
          data_hits: DataHits::default(),
       };
-      let held = || {
-         // SAFETY: the slot is a live word in the leaked buffer.
-         unsafe { u64::from_le_bytes(std::ptr::read(slot as *const [u8; 8])) }
-      };
       assert_eq!(Dispatch::slot(&image, site), Some(slot));
       let mut dispatch = Dispatch::new();
-      // SAFETY: the stub calls the handler with its own context, and nothing
+      // SAFETY: the stub calls the handlers with its own context, and nothing
       // else calls it in this test.
-      assert_eq!(unsafe { dispatch.install(&image, site, handler) }.unwrap(), 0);
-      let installed: Handler = handler;
-      assert_eq!(held(), installed as usize as u64);
-      // SAFETY: as above, putting back the value the slot held.
+      let previous = unsafe { dispatch.install(&image, site, enter, leave) }.unwrap();
+      assert_eq!(previous, [0, 0]);
+      let installed: Enter = enter;
+      let installed_leave: Leave = leave;
+      assert_eq!(image.read_usize(slot), Some(installed as usize));
+      assert_eq!(image.read_usize(slot + 8), Some(installed_leave as usize));
+      // SAFETY: as above, putting back what the slots held.
       unsafe { dispatch.restore(&image) }.unwrap();
-      assert_eq!(held(), 0);
+      assert_eq!(image.read_usize(slot), Some(0));
+      assert_eq!(image.read_usize(slot + 8), Some(0));
       // A site that is no stub entry is refused.
-      assert!(unsafe { dispatch.install(&image, stub_at, handler) }.is_err());
+      assert!(unsafe { dispatch.install(&image, stub_at, enter, leave) }.is_err());
+   }
+
+   #[test]
+   fn saves_and_finds_a_context() {
+      let context = Context {
+         nzcv: 0xA000_0000,
+         site: 0x1234,
+         lr:   0x5678,
+         sp:   0x9ABC,
+         x:    [7; 18],
+      };
+      push(context);
+      assert_eq!(pop(), Some(context));
+      assert_eq!(pop(), None);
    }
 }

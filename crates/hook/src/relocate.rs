@@ -203,7 +203,7 @@ pub fn trampoline(words: &[u32], pc: usize, to: usize) -> Result<Vec<u32>, Error
 /// The handler may change any field, and the replayed prologue sees the
 /// change.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Context {
    /// The condition flags.
    pub nzcv: u64,
@@ -211,11 +211,18 @@ pub struct Context {
    pub site: u64,
    /// The link register.
    pub lr:   u64,
-   /// Set by a handler that ran the replay, so the stub returns instead of
-   /// replaying.
-   pub done: u64,
+   /// The stack pointer at the entry, for stack arguments.
+   pub sp: u64,
    /// x0 through x17.
    pub x:    [u64; 18],
+}
+
+/// What a leave handler returns: the caller's `x0` and return address.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+   pub x0: u64,
+   pub lr: u64,
 }
 
 /// `stp xN, xM, [sp, #-16]!`.
@@ -231,111 +238,6 @@ const MSR_NZCV: u32 = 0xD51B_4200 | 0x11;
 const MOV_X0_SP: u32 = 0x9100_03E0;
 /// `mov x16, sp`, which ORR cannot express since x31 there is xzr.
 const MOV_X16_SP: u32 = 0x9100_03F0;
-
-/// The instructions a dispatch stub at `to` runs for `words` stolen from
-/// `pc`, taking the handler address from `slot`.
-///
-/// The stub saves the caller-saved registers and calls the handler with a
-/// [`Context`] of them and, in `x1`, the address of the replay. The replay
-/// restores the registers from the context and continues the function,
-/// returning to the handler as the function returns. A handler that ran it
-/// sets [`Context::done`], and the stub then returns the handler's `x0` to
-/// the caller. A handler that did not run it leaves `done` clear, and the
-/// stub restores the registers and replays the stolen instructions itself.
-pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>, Error> {
-   let fail = || Error::Slot { at: to, slot };
-   if to & 3 != 0 {
-      return Err(Error::Aligned { at: to });
-   }
-   if words.is_empty() {
-      return Err(Error::Replay {
-         at:   pc,
-         what: "no instructions to steal",
-      });
-   }
-   let steal = plan(words, pc);
-   if steal.len < words.len() {
-      return Err(Error::Replay {
-         at:   pc + steal.len * 4,
-         what: "the window ends before it is fully stolen",
-      });
-   }
-   let mut code = Vec::new();
-   // Pushed high to low so that `Context::x` reads x0 first.
-   for pair in (0..9).rev() {
-      code.push(stp_pre(pair * 2, pair * 2 + 1));
-   }
-   code.push(0xF81F_0FFE); // str x30, [sp, #-16]!
-   code.push(0xF900_07FF); // str xzr, [sp, #8]: done starts zero
-   code.push(MRS_NZCV);
-   address(&mut code, 16, pc); // the site
-   code.push(stp_pre(17, 16)); // nzcv and the site
-   code.push(MOV_X0_SP);
-   let adr_at = code.len();
-   code.push(0); // adr x1, replay
-   let at = to + code.len() * 4;
-   code.push(adrp(16, slot, at).ok_or_else(fail)?);
-   code.push(ldr(16, 16, slot & ADRP_MASK).ok_or_else(fail)?);
-   code.push(0xB400_0050); // cbz x16, +8: no handler installed
-   code.push(0xD63F_0200); // blr x16
-   code.push(ldr(17, 31, 24).ok_or_else(fail)?); // done
-   let check = code.len();
-   code.push(0); // cbnz x17, done
-   // The handler left done clear: restore here, free the context frame and
-   // continue the function with its own stack.
-   code.push(ldr(30, 31, 16).ok_or_else(fail)?); // the entry's lr
-   code.push(MOV_X16_SP);
-   restore(&mut code, 16);
-   code.push(ADD_SP_CONTEXT);
-   let branch_at = code.len();
-   code.push(0); // b replay
-   let replay_at = to + code.len() * 4;
-   // The handler's replay: restore from the context in x0, keeping x30 as
-   // the handler's return address so the function returns to it. The
-   // context frame stays, since the handler's own frame is below it.
-   code.push(mov_reg(16, 0)); // mov x16, x0
-   restore(&mut code, 16);
-   let common = to + code.len() * 4;
-   let mut ended = false;
-   for (index, &word) in words.iter().enumerate() {
-      let from = pc + index * 4;
-      let at = to + code.len() * 4;
-      ended = matches!(fate(word, from), Fate::Tail | Fate::Ends);
-      replay(&mut code, word, from, at)?;
-   }
-   if !ended {
-      let at = to + code.len() * 4;
-      let target = pc + words.len() * 4;
-      jump(&mut code, target, at).map_err(|()| Error::Branch { at, target })?;
-   }
-   // The handler ran the replay: return what it left in the context.
-   let done_at = to + code.len() * 4;
-   code.push(ldp_offset(0, 1, 31, 32).ok_or_else(fail)?);
-   code.push(ldr(30, 31, 16).ok_or_else(fail)?);
-   code.push(ADD_SP_CONTEXT);
-   code.push(RET);
-
-   code[adr_at] = adr(1, replay_at, to + adr_at * 4).ok_or(Error::Branch {
-      at:     to + adr_at * 4,
-      target: replay_at,
-   })?;
-   code[branch_at] = branch(to + branch_at * 4, common).ok_or(Error::Branch {
-      at:     to + branch_at * 4,
-      target: common,
-   })?;
-   let offset = u32::try_from((done_at - (to + check * 4)) / 4).map_err(|_| Error::Branch {
-      at:     to + check * 4,
-      target: done_at,
-   })?;
-   if offset >= 1 << 19 {
-      return Err(Error::Branch {
-         at:     to + check * 4,
-         target: done_at,
-      });
-   }
-   code[check] = 0xB500_0000 | (offset << 5) | 0x11; // cbnz x17
-   Ok(code)
-}
 
 /// The instructions a two-phase stub at `to` runs for `words` stolen from
 /// `pc`, taking an enter and a leave handler from `slot`.
@@ -670,21 +572,14 @@ mod tests {
       Context,
       Fate,
       detour,
-      MRS_NZCV,
-      MSR_NZCV,
       Reach,
       branch,
       entry,
       fate,
-      ldp_offset,
-      ldr,
-      mov_reg,
       plan,
       relocate,
       signed,
       slot,
-      stp_pre,
-      stub,
       trampoline,
    };
    use crate::arm64::{
@@ -829,55 +724,9 @@ mod tests {
    }
 
    #[test]
-   fn stub_hands_the_handler_a_context() {
-      let (pc, to, slot) = (0x047d_8aac, 0x30f0, 0x59e_2258);
-      let code = stub(&[STP], pc, to, slot).unwrap();
-      for pair in 0..9u8 {
-         let saved = 8 - pair;
-         assert_eq!(code[usize::from(pair)], stp_pre(saved * 2, saved * 2 + 1));
-      }
-      assert_eq!(code[9], 0xF81F_0FFE); // str x30, [sp, #-16]!
-      assert_eq!(code[10], 0xF900_07FF); // str xzr, [sp, #8]
-      assert_eq!(code[11], MRS_NZCV);
-      let store = code.iter().position(|&word| word == stp_pre(17, 16)).unwrap();
-      let replay_at = match decode(code[store + 2], to + (store + 2) * 4) {
-         Insn::Adr { rd: 1, target } => target,
-         other => panic!("{other:?}"),
-      };
-      assert_eq!(target_of(code[store + 3], to + (store + 3) * 4), slot & !0xFFF);
-      assert_eq!(
-         usize::try_from((code[store + 4] >> 10) & 0xFFF).unwrap() * 8,
-         slot & 0xFFF
-      );
-      // The replay restores from the context in x0, keeping x30.
-      let replay = (replay_at - to) / 4;
-      assert_eq!(code[replay], mov_reg(16, 0));
-      assert_eq!(code[replay + 1], ldr(17, 16, 0).unwrap());
-      assert_eq!(code[replay + 2], MSR_NZCV);
-      for pair in 0..8u8 {
-         let offset = 32 + usize::from(pair) * 16;
-         assert_eq!(
-            code[replay + 3 + usize::from(pair)],
-            ldp_offset(pair * 2, pair * 2 + 1, 16, offset).unwrap()
-         );
-      }
-      assert_eq!(code[replay + 11], ldr(17, 16, 168).unwrap());
-      assert_eq!(code[replay + 12], ldr(16, 16, 160).unwrap());
-      assert_eq!(code[replay + 13], STP);
-      assert_eq!(target_of(code[replay + 14], to + (replay + 14) * 4), pc + 4);
-      // The done path returns the context's x0 to the caller.
-      assert_eq!(&code[code.len() - 4..], &[
-         ldp_offset(0, 1, 31, 32).unwrap(),
-         0xF940_0BFE, // ldr x30, [sp, #16]
-         0x9102_C3FF, // add sp, sp, #176
-         RET,
-      ]);
-   }
-
-   #[test]
    fn slot_reads_back_from_the_stub() {
-      let (pc, to, at) = (0x047d_8aac, 0x30f0, 0x59e_2258);
-      let code = stub(&[STP], pc, to, at).unwrap();
+      let (pc, to, at) = (0x047d_8aac, 0x30f0, 0x59e_2260);
+      let code = detour(&[NOP], pc, to, at).unwrap();
       assert_eq!(slot(&code, to), Some(at));
       assert_eq!(entry(branch(pc, to).unwrap(), pc), Some(to));
       assert_eq!(entry(STP, pc), None);
@@ -892,58 +741,9 @@ mod tests {
       assert_eq!(offset_of!(Context, nzcv), 0);
       assert_eq!(offset_of!(Context, site), 8);
       assert_eq!(offset_of!(Context, lr), 16);
-      assert_eq!(offset_of!(Context, done), 24);
+      assert_eq!(offset_of!(Context, sp), 24);
       assert_eq!(offset_of!(Context, x), 32);
       assert_eq!(size_of::<Context>(), 176);
-   }
-
-   /// The stub ABI, executed rather than inspected: every path runs on a
-   /// small `AArch64` interpreter over mock memory, and every register, SP, LR
-   /// and NZCV is compared with what the ABI promises.
-   #[test]
-   fn the_stub_round_trips_through_a_context() {
-      for mode in [Mode::Empty, Mode::Clobber, Mode::Done] {
-         let mut machine = Machine::new();
-         let (site, stub_at, slot, handler, caller) =
-            (0x1000, 0x2000, 0x3000, 0x4000, 0x5000);
-         let stolen = 0xD100_83FF; // sub sp, sp, #0x20
-         let code = stub(
-            &[stolen],
-            usize::try_from(site).unwrap(),
-            usize::try_from(stub_at).unwrap(),
-            usize::try_from(slot).unwrap(),
-         )
-         .unwrap();
-         machine.load(stub_at, &code);
-         machine.write(slot, 8, if mode == Mode::Empty { 0 } else { handler });
-         machine.sp = 0x8000;
-         machine.x[30] = caller;
-         for (reg, value) in machine.x.iter_mut().enumerate().take(18) {
-            *value = 0x1111_0000 + reg as u64;
-         }
-         machine.nzcv = 0xA000_0000;
-         machine.pc = stub_at;
-         machine.mode = mode;
-         machine.enter = handler;
-         machine.run(if mode == Mode::Done { caller } else { site + 4 });
-         match mode {
-            Mode::Done => {
-               assert_eq!(machine.pc, caller, "returned to the caller");
-               assert_eq!(machine.sp, 0x8000, "context frame freed");
-               assert_eq!(machine.x[0], 0x1234, "the handler's value");
-            },
-            Mode::Empty | Mode::Clobber => {
-               assert_eq!(machine.pc, site + 4, "continued past the site");
-               assert_eq!(machine.sp, 0x8000 - 0x20, "only the stolen effect");
-               for (reg, value) in machine.x.iter().enumerate().take(18) {
-                  assert_eq!(*value, 0x1111_0000 + reg as u64, "x{reg}");
-               }
-               assert_eq!(machine.x[30], caller);
-               assert_eq!(machine.nzcv, 0xA000_0000);
-            },
-            Mode::DetourRun | Mode::DetourSkip => unreachable!(),
-         }
-      }
    }
 
    /// The two-phase stub: the original runs on the entry stack, and the leave
@@ -981,7 +781,7 @@ mod tests {
          assert_eq!(machine.sp, 0x8000, "stack balanced");
          let expected = match mode {
             Mode::DetourRun => 0x1111_0001, // leave added one to the original's x0
-            _ => 0x99,                      // enter skipped it with a result
+            Mode::DetourSkip => 0x99,       // enter skipped it with a result
          };
          assert_eq!(machine.x[0], expected);
       }
@@ -989,12 +789,6 @@ mod tests {
 
    #[derive(Clone, Copy, PartialEq, Eq)]
    enum Mode {
-      /// The slot holds no handler.
-      Empty,
-      /// The handler clobbers every caller-saved register and returns.
-      Clobber,
-      /// The handler leaves a result and sets done.
-      Done,
       /// The enter handler asks for the original to run.
       DetourRun,
       /// The enter handler skips the original with a result.
@@ -1023,7 +817,7 @@ mod tests {
             pc:         0,
             nzcv:       0,
             memory:     vec![0; 0x10000],
-            mode:       Mode::Empty,
+            mode:       Mode::DetourRun,
             enter:      0,
             leave:      0,
             returns_at: 0,
@@ -1084,20 +878,12 @@ mod tests {
             }
             if self.enter != 0 && self.pc == self.enter {
                match self.mode {
-                  Mode::Done => {
-                     let context = self.x[0];
-                     self.write(context + 24, 8, 1); // done
-                     self.write(context + 32, 8, 0x1234); // x0
-                     self.clobber();
-                  },
-                  Mode::Clobber => self.clobber(),
                   Mode::DetourRun => self.x[0] = 1,
                   Mode::DetourSkip => {
                      let context = self.x[0];
                      self.write(context + 32, 8, 0x99); // x0
                      self.x[0] = 0;
                   },
-                  Mode::Empty => {},
                }
                self.pc = self.x[30];
                continue;
@@ -1111,12 +897,6 @@ mod tests {
             self.step();
          }
          panic!("the stub did not finish: pc {:#x}", self.pc);
-      }
-
-      fn clobber(&mut self) {
-         for (reg, value) in self.x.iter_mut().enumerate().take(18) {
-            *value = 0xDEAD_0000 + reg as u64;
-         }
       }
 
       #[expect(clippy::too_many_lines, reason = "one arm per instruction the stub uses")]

@@ -440,8 +440,8 @@ impl Pool {
          .free()
          .iter()
          .find_map(|&(addr, len)| {
-            let slot = addr.next_multiple_of(8);
-            (slot - addr + 8 <= len).then_some((slot, addr + len))
+            let slot = addr.next_multiple_of(16);
+            (slot - addr + 16 <= len).then_some((slot, addr + len))
          })
          .ok_or_else(|| Error::Host("no free writable space for a slot".to_owned()))?;
       Ok(Self {
@@ -478,7 +478,7 @@ impl Pool {
             .image
             .read_u32(site)
             .ok_or_else(|| Error::Host(format!("{site:#x} is unmapped")))?;
-         let stub = relocate::stub(&[word], site, self.at, self.slot)
+         let stub = relocate::detour(&[word], site, self.at, self.slot)
             .map_err(|err| Error::Host(err.to_string()))?;
          let branch = relocate::branch(site, self.at)
             .ok_or_else(|| Error::Host(format!("{site:#x} cannot reach {:#x}", self.at)))?;
@@ -500,7 +500,7 @@ impl Pool {
       }
       let slot_end = self
          .slot
-         .checked_add(8)
+         .checked_add(16)
          .ok_or_else(|| Error::Host("the slot overflows".to_owned()))?;
       if slot_end > self.slot_end {
          return Err(Error::Host("no room for another slot".to_owned()));
@@ -692,7 +692,7 @@ mod tests {
          patched.image.read_u32(site).unwrap(),
          relocate::branch(site, hook.trampoline).unwrap()
       );
-      let expected = relocate::stub(&[stolen], site, hook.trampoline, hook.slot).unwrap();
+      let expected = relocate::detour(&[stolen], site, hook.trampoline, hook.slot).unwrap();
       let pool_at = patched.file_offset(hook.trampoline).unwrap();
       let wrote = (0..expected.len())
          .map(|index| {
@@ -710,7 +710,7 @@ mod tests {
       );
       let second = pool.hook(&mut data, host_call, "second", 0).unwrap();
       assert!(second.trampoline >= hook.trampoline + expected.len() * 4);
-      assert_eq!(second.slot, hook.slot + 8);
+      assert_eq!(second.slot, hook.slot + 16);
       // A site that starts no function is refused, not patched.
       assert!(pool.hook(&mut data, site + 2, "miss", 0).is_err());
    }
