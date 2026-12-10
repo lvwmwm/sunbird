@@ -232,14 +232,40 @@ fn load_weak(path: &str, data: &mut [u8], dylib: &str) -> Result<(), Error> {
    }
    let count = word(data, 16)?;
    let size = word(data, 20)?;
+   // The command area must fit the file, so a bogus size cannot wrap.
+   let commands_end = HEADER
+      .checked_add(usize::try_from(size).map_err(|_| fail("load commands run past the file"))?)
+      .filter(|&end| end <= data.len())
+      .ok_or_else(|| fail("load commands run past the file"))?;
 
    let mut at = HEADER;
    let mut first_section = usize::MAX;
    for _ in 0..count {
+      if at.checked_add(8).is_none_or(|end| end > commands_end) {
+         return Err(fail("load commands run past the file"));
+      }
       let (cmd, cmdsize) = (word(data, at)?, word(data, at + 4)? as usize);
+      // Commands are 8-byte aligned and at least 8 bytes, so a zero size
+      // cannot spin and a wrapping one cannot escape.
+      if cmdsize < 8 || cmdsize % 8 != 0 {
+         return Err(fail("a load command has a bad size"));
+      }
+      let after = at
+         .checked_add(cmdsize)
+         .filter(|&end| end <= commands_end)
+         .ok_or_else(|| fail("a load command runs past the load commands"))?;
       match cmd {
          LC_SEGMENT_64 => {
-            for section in 0..word(data, at + 64)? as usize {
+            if cmdsize < 72 {
+               return Err(fail("a segment command is too short"));
+            }
+            let sections = word(data, at + 64)? as usize;
+            sections
+               .checked_mul(80)
+               .and_then(|table| table.checked_add(72))
+               .filter(|&table| table <= cmdsize)
+               .ok_or_else(|| fail("a segment command is too short"))?;
+            for section in 0..sections {
                let offset = word(data, at + 72 + section * 80 + 48)? as usize;
                if offset != 0 {
                   first_section = first_section.min(offset);
@@ -247,8 +273,15 @@ fn load_weak(path: &str, data: &mut [u8], dylib: &str) -> Result<(), Error> {
             }
          },
          LC_LOAD_DYLIB | LC_LOAD_WEAK_DYLIB => {
+            if cmdsize < DYLIB_COMMAND as usize {
+               return Err(fail("a dylib command is too short"));
+            }
+            let name_at = at
+               .checked_add(word(data, at + 8)? as usize)
+               .filter(|&name_at| name_at <= after)
+               .ok_or_else(|| fail("a dylib name runs past its command"))?;
             let name = data
-               .get(at + word(data, at + 8)? as usize..at + cmdsize)
+               .get(name_at..after)
                .ok_or_else(|| fail("a dylib name runs past its command"))?;
             if name.split(|&byte| byte == 0).next() == Some(dylib.as_bytes()) {
                return Ok(());
@@ -256,16 +289,19 @@ fn load_weak(path: &str, data: &mut [u8], dylib: &str) -> Result<(), Error> {
          },
          _ => {},
       }
-      at += cmdsize;
+      at = after;
    }
 
    let name = DYLIB_COMMAND as usize;
    let cmdsize = (name + dylib.len() + 1).next_multiple_of(8);
    let cmdsize_word = u32::try_from(cmdsize).map_err(|_| fail("the dylib path is too long"))?;
-   let end = HEADER + size as usize;
+   let end = commands_end;
+   let free_end = end
+      .checked_add(cmdsize)
+      .filter(|&free_end| free_end <= first_section)
+      .ok_or_else(|| fail("no room for another load command"))?;
    let free = data
-      .get_mut(end..end + cmdsize)
-      .filter(|_| end + cmdsize <= first_section)
+      .get_mut(end..free_end)
       .filter(|free| free.iter().all(|&byte| byte == 0))
       .ok_or_else(|| fail("no room for another load command"))?;
    let fields = [
@@ -281,8 +317,14 @@ fn load_weak(path: &str, data: &mut [u8], dylib: &str) -> Result<(), Error> {
    }
    free[name..name + dylib.len()].copy_from_slice(dylib.as_bytes());
 
-   data[16..20].copy_from_slice(&(count + 1).to_le_bytes());
-   data[20..24].copy_from_slice(&(size + cmdsize_word).to_le_bytes());
+   let count = count
+      .checked_add(1)
+      .ok_or_else(|| fail("too many load commands"))?;
+   let size = size
+      .checked_add(cmdsize_word)
+      .ok_or_else(|| fail("the load commands are too large"))?;
+   data[16..20].copy_from_slice(&count.to_le_bytes());
+   data[20..24].copy_from_slice(&size.to_le_bytes());
    Ok(())
 }
 
@@ -582,25 +624,33 @@ fn prepare_info_plist(data: &mut Vec<u8>) {
 
 /// Removes `UISupportedDevices` from an XML `Info.plist`.
 fn strip_supported_devices(data: &mut Vec<u8>) {
+   const KEY: &str = "<key>UISupportedDevices</key>";
    let Ok(text) = std::str::from_utf8(data) else {
       return;
    };
-   let Some(key_at) = text.find("<key>UISupportedDevices</key>") else {
+   let Some(key_at) = text.find(KEY) else {
       return;
    };
-   let line_start = text[..key_at].rfind('\n').map_or(key_at, |pos| pos + 1);
-   let rest = &text[key_at..];
-   let Some(end_rel) = rest.find("</array>") else {
+   // Only the key and its array go: a minified plist has no whole line to
+   // spare, and an empty array is `<array/>`.
+   let after_key = key_at + KEY.len();
+   let rest = text[after_key..].trim_start();
+   let value_at = text.len() - rest.len();
+   let Some(tail) = rest.strip_prefix("<array") else {
       return;
    };
-   let mut remove_end = key_at + end_rel + "</array>".len();
-   if text[remove_end..].starts_with('\r') {
-      remove_end += 1;
-   }
-   if text[remove_end..].starts_with('\n') {
-      remove_end += 1;
-   }
-   data.drain(line_start..remove_end);
+   let tail = tail.trim_start();
+   let length = if tail.starts_with("/>") {
+      rest.len() - tail.len() + 2
+   } else if tail.starts_with('>') {
+      let Some(close) = rest.find("</array>") else {
+         return;
+      };
+      close + "</array>".len()
+   } else {
+      return;
+   };
+   data.drain(key_at..value_at + length);
 }
 
 /// Replaces `MinimumOSVersion` with [`IOS_MINIMUM`] when it claims a newer
@@ -645,6 +695,36 @@ mod tests {
       assert!(!out.contains("UISupportedDevices"));
       assert!(!out.contains("iPad14,1"));
       assert!(out.contains("UIDeviceFamily"));
+   }
+
+   #[test]
+   fn strips_supported_devices_from_a_minified_plist() {
+      let mut plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>UISupportedDevices</key><array><string>iPad14,1</string></array><key>UIDeviceFamily</key><array><integer>1</integer></array></dict></plist>"#
+         .to_vec();
+      strip_supported_devices(&mut plist);
+      let out = String::from_utf8(plist).unwrap();
+      assert!(!out.contains("UISupportedDevices"), "{out}");
+      assert!(!out.contains("iPad14,1"), "{out}");
+      assert!(out.contains("<plist version=\"1.0\"><dict>"), "{out}");
+      assert!(
+         out.contains("<key>UIDeviceFamily</key><array><integer>1</integer></array>"),
+         "{out}"
+      );
+   }
+
+   #[test]
+   fn strips_an_empty_supported_devices_array() {
+      let mut plist =
+         b"<dict><key>UISupportedDevices</key><array/><key>UIDeviceFamily</key><array><integer>1</integer></array></dict>"
+            .to_vec();
+      strip_supported_devices(&mut plist);
+      let out = String::from_utf8(plist).unwrap();
+      assert!(!out.contains("UISupportedDevices"), "{out}");
+      assert!(
+         out.contains("<key>UIDeviceFamily</key><array><integer>1</integer></array>"),
+         "{out}"
+      );
    }
 
    #[test]
