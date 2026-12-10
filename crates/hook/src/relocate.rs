@@ -229,6 +229,8 @@ const MRS_NZCV: u32 = 0xD53B_4200 | 0x11;
 const MSR_NZCV: u32 = 0xD51B_4200 | 0x11;
 /// `mov x0, sp`.
 const MOV_X0_SP: u32 = 0x9100_03E0;
+/// `mov x16, sp`, which ORR cannot express since x31 there is xzr.
+const MOV_X16_SP: u32 = 0x9100_03F0;
 
 /// The instructions a dispatch stub at `to` runs for `words` stolen from
 /// `pc`, taking the handler address from `slot`.
@@ -282,7 +284,7 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
    // The handler left done clear: restore here, free the context frame and
    // continue the function with its own stack.
    code.push(ldr(30, 31, 16).ok_or_else(fail)?); // the entry's lr
-   code.push(mov_reg(16, 31)); // mov x16, sp
+   code.push(MOV_X16_SP);
    restore(&mut code, 16);
    code.push(ADD_SP_CONTEXT);
    let branch_at = code.len();
