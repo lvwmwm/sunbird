@@ -337,6 +337,104 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
    Ok(code)
 }
 
+/// The instructions a two-phase stub at `to` runs for `words` stolen from
+/// `pc`, taking an enter and a leave handler from `slot`.
+///
+/// The enter handler decides with its return value: nonzero runs the
+/// original, zero skips it and returns `Context::x[0]` to the caller. The
+/// original runs with the entry's stack pointer, and as it returns the leave
+/// handler gets its return value in `x0` and hands back the final `x0` and
+/// return address in `x0` and `x1`. The slot holds the enter handler followed
+/// by the leave handler, and is 16-byte aligned.
+pub fn detour(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>, Error> {
+   let fail = || Error::Slot { at: to, slot };
+   if to & 3 != 0 {
+      return Err(Error::Aligned { at: to });
+   }
+   if slot & 15 != 0 {
+      return Err(fail());
+   }
+   if words.is_empty() {
+      return Err(Error::Replay {
+         at:   pc,
+         what: "no instructions to steal",
+      });
+   }
+   let steal = plan(words, pc);
+   if steal.len < words.len() {
+      return Err(Error::Replay {
+         at:   pc + steal.len * 4,
+         what: "the window ends before it is fully stolen",
+      });
+   }
+   let mut code = Vec::new();
+   for pair in (0..9).rev() {
+      code.push(stp_pre(pair * 2, pair * 2 + 1));
+   }
+   code.push(0x9102_43F1); // add x17, sp, #144: the entry's sp
+   code.push(stp_pre(30, 17)); // lr and the entry's sp
+   code.push(MRS_NZCV);
+   address(&mut code, 16, pc); // the site
+   code.push(stp_pre(17, 16)); // nzcv and the site
+   code.push(MOV_X0_SP);
+   let at = to + code.len() * 4;
+   code.push(adrp(16, slot, at).ok_or_else(fail)?);
+   code.push(ldr(16, 16, slot & ADRP_MASK).ok_or_else(fail)?);
+   code.push(0xD63F_0200); // blr enter
+   let skip_check = code.len();
+   code.push(0); // cbz x0, skip
+   // Run the original with the entry's own stack pointer.
+   code.push(MOV_X16_SP);
+   restore(&mut code, 16);
+   code.push(ADD_SP_CONTEXT);
+   let cont_adr = code.len();
+   code.push(0); // adr x30, cont
+   let mut ended = false;
+   for (index, &word) in words.iter().enumerate() {
+      let from = pc + index * 4;
+      let at = to + code.len() * 4;
+      ended = matches!(fate(word, from), Fate::Tail | Fate::Ends);
+      replay(&mut code, word, from, at)?;
+   }
+   if !ended {
+      let at = to + code.len() * 4;
+      let target = pc + words.len() * 4;
+      jump(&mut code, target, at).map_err(|()| Error::Branch { at, target })?;
+   }
+   let skip_at = to + code.len() * 4;
+   // Skipped: return the enter handler's value.
+   code.push(ldp_offset(0, 1, 31, 32).unwrap_or_default());
+   code.push(ldr(8, 31, 96).unwrap_or_default());
+   code.push(ldr(30, 31, 16).unwrap_or_default());
+   code.push(ADD_SP_CONTEXT);
+   code.push(RET);
+   let cont_at = to + code.len() * 4;
+   // The original returned: let the leave handler rewrite it.
+   let at = to + code.len() * 4;
+   code.push(adrp(16, slot, at).ok_or_else(fail)?);
+   code.push(ldr(16, 16, (slot & ADRP_MASK) + 8).ok_or_else(fail)?);
+   code.push(0xD63F_0200); // blr leave
+   code.push(mov_reg(30, 1)); // mov x30, x1
+   code.push(RET);
+
+   code[cont_adr] = adr(30, cont_at, to + cont_adr * 4).ok_or(Error::Branch {
+      at:     to + cont_adr * 4,
+      target: cont_at,
+   })?;
+   let offset = u32::try_from((skip_at - (to + skip_check * 4)) / 4).map_err(|_| Error::Branch {
+      at:     to + skip_check * 4,
+      target: skip_at,
+   })?;
+   if offset >= 1 << 19 {
+      return Err(Error::Branch {
+         at:     to + skip_check * 4,
+         target: skip_at,
+      });
+   }
+   code[skip_check] = 0xB400_0000 | (offset << 5); // cbz x0
+   Ok(code)
+}
+
 /// Restores x0 through x17 and nzcv from the context at `base`, which it
 /// leaves holding x16's saved value.
 fn restore(code: &mut Vec<u32>, base: u8) {
@@ -571,6 +669,7 @@ mod tests {
    use super::{
       Context,
       Fate,
+      detour,
       MRS_NZCV,
       MSR_NZCV,
       Reach,
@@ -825,7 +924,8 @@ mod tests {
          machine.nzcv = 0xA000_0000;
          machine.pc = stub_at;
          machine.mode = mode;
-         machine.run(handler, if mode == Mode::Done { caller } else { site + 4 });
+         machine.enter = handler;
+         machine.run(if mode == Mode::Done { caller } else { site + 4 });
          match mode {
             Mode::Done => {
                assert_eq!(machine.pc, caller, "returned to the caller");
@@ -841,7 +941,49 @@ mod tests {
                assert_eq!(machine.x[30], caller);
                assert_eq!(machine.nzcv, 0xA000_0000);
             },
+            Mode::DetourRun | Mode::DetourSkip => unreachable!(),
          }
+      }
+   }
+
+   /// The two-phase stub: the original runs on the entry stack, and the leave
+   /// handler rewrites what it returned.
+   #[test]
+   fn the_detour_round_trips_through_a_context() {
+      for mode in [Mode::DetourRun, Mode::DetourSkip] {
+         let mut machine = Machine::new();
+         let (site, stub_at, slot, enter, leave, caller) =
+            (0x1000, 0x2000, 0x3000, 0x4000, 0x4100, 0x5000);
+         let code = detour(
+            &[NOP],
+            usize::try_from(site).unwrap(),
+            usize::try_from(stub_at).unwrap(),
+            usize::try_from(slot).unwrap(),
+         )
+         .unwrap();
+         machine.load(stub_at, &code);
+         machine.write(slot, 8, enter);
+         machine.write(slot + 8, 8, leave);
+         machine.sp = 0x8000;
+         machine.x[30] = caller;
+         for (reg, value) in machine.x.iter_mut().enumerate().take(18) {
+            *value = 0x1111_0000 + reg as u64;
+         }
+         machine.nzcv = 0xA000_0000;
+         machine.pc = stub_at;
+         machine.mode = mode;
+         machine.enter = enter;
+         machine.leave = leave;
+         machine.returns_at = site + 4;
+         machine.caller = caller;
+         machine.run(caller);
+         assert_eq!(machine.pc, caller, "returned to the caller");
+         assert_eq!(machine.sp, 0x8000, "stack balanced");
+         let expected = match mode {
+            Mode::DetourRun => 0x1111_0001, // leave added one to the original's x0
+            _ => 0x99,                      // enter skipped it with a result
+         };
+         assert_eq!(machine.x[0], expected);
       }
    }
 
@@ -853,27 +995,39 @@ mod tests {
       Clobber,
       /// The handler leaves a result and sets done.
       Done,
+      /// The enter handler asks for the original to run.
+      DetourRun,
+      /// The enter handler skips the original with a result.
+      DetourSkip,
    }
 
    /// Just enough `AArch64` to run a dispatch stub.
    struct Machine {
-      x:       [u64; 31],
-      sp:      u64,
-      pc:      u64,
-      nzcv:    u64,
-      memory:  Vec<u8>,
-      mode:    Mode,
+      x:          [u64; 31],
+      sp:         u64,
+      pc:         u64,
+      nzcv:       u64,
+      memory:     Vec<u8>,
+      mode:       Mode,
+      enter:      u64,
+      leave:      u64,
+      returns_at: u64,
+      caller:     u64,
    }
 
    impl Machine {
       fn new() -> Self {
          Self {
-            x:      [0; 31],
-            sp:     0,
-            pc:     0,
-            nzcv:   0,
-            memory: vec![0; 0x10000],
-            mode:   Mode::Empty,
+            x:          [0; 31],
+            sp:         0,
+            pc:         0,
+            nzcv:       0,
+            memory:     vec![0; 0x10000],
+            mode:       Mode::Empty,
+            enter:      0,
+            leave:      0,
+            returns_at: 0,
+            caller:     0,
          }
       }
 
@@ -917,29 +1071,52 @@ mod tests {
          }
       }
 
-      /// Runs until it reaches `until`.
-      fn run(&mut self, handler: u64, until: u64) {
+      /// Runs until it reaches `until`, modelling the handler calls and a
+      /// return from the original at `returns_at`.
+      fn run(&mut self, until: u64) {
          for _ in 0..1000 {
-            if self.pc == handler {
-               if self.mode == Mode::Done {
-                  let context = self.x[0];
-                  self.write(context + 24, 8, 1); // done
-                  self.write(context + 32, 8, 0x1234); // x0
-               }
-               if self.mode != Mode::Empty {
-                  for (reg, value) in self.x.iter_mut().enumerate().take(18) {
-                     *value = 0xDEAD_0000 + reg as u64;
-                  }
+            if self.pc == until {
+               return;
+            }
+            if self.returns_at != 0 && self.pc == self.returns_at {
+               self.pc = self.x[30];
+               continue;
+            }
+            if self.enter != 0 && self.pc == self.enter {
+               match self.mode {
+                  Mode::Done => {
+                     let context = self.x[0];
+                     self.write(context + 24, 8, 1); // done
+                     self.write(context + 32, 8, 0x1234); // x0
+                     self.clobber();
+                  },
+                  Mode::Clobber => self.clobber(),
+                  Mode::DetourRun => self.x[0] = 1,
+                  Mode::DetourSkip => {
+                     let context = self.x[0];
+                     self.write(context + 32, 8, 0x99); // x0
+                     self.x[0] = 0;
+                  },
+                  Mode::Empty => {},
                }
                self.pc = self.x[30];
                continue;
             }
-            if self.pc == until {
-               return;
+            if self.leave != 0 && self.pc == self.leave {
+               self.x[0] += 1;
+               self.x[1] = self.caller;
+               self.pc = self.x[30];
+               continue;
             }
             self.step();
          }
          panic!("the stub did not finish: pc {:#x}", self.pc);
+      }
+
+      fn clobber(&mut self) {
+         for (reg, value) in self.x.iter_mut().enumerate().take(18) {
+            *value = 0xDEAD_0000 + reg as u64;
+         }
       }
 
       #[expect(clippy::too_many_lines, reason = "one arm per instruction the stub uses")]
