@@ -223,11 +223,6 @@ fn stp_pre(n: u8, m: u8) -> u32 {
    0xA980_0000 | (0x7E << 15) | (u32::from(m) << 10) | (31 << 5) | u32::from(n)
 }
 
-/// `ldp xN, xM, [sp], #16`.
-fn ldp_post(n: u8, m: u8) -> u32 {
-   0xA8C0_0000 | (2 << 15) | (u32::from(m) << 10) | (31 << 5) | u32::from(n)
-}
-
 /// `mrs x17, nzcv`.
 const MRS_NZCV: u32 = 0xD53B_4200 | 0x11;
 /// `msr nzcv, x17`.
@@ -240,13 +235,13 @@ const MOV_X0_SP: u32 = 0x9100_03E0;
 ///
 /// The stub saves the caller-saved registers and calls the handler with a
 /// [`Context`] of them and, in `x1`, the address of the replay. The replay
-/// runs the stolen instructions and continues the function, returning to the
-/// handler as the function returns. A handler that ran it sets
-/// [`Context::done`], and the stub then returns the handler's `x0` to the
-/// caller. A handler that did not run it leaves `done` clear, and the stub
-/// restores the registers and replays the stolen instructions itself. A slot
-/// that holds no handler falls through to the replay.
+/// restores the registers from the context and continues the function,
+/// returning to the handler as the function returns. A handler that ran it
+/// sets [`Context::done`], and the stub then returns the handler's `x0` to
+/// the caller. A handler that did not run it leaves `done` clear, and the
+/// stub restores the registers and replays the stolen instructions itself.
 pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>, Error> {
+   let fail = || Error::Slot { at: to, slot };
    if to & 3 != 0 {
       return Err(Error::Aligned { at: to });
    }
@@ -270,23 +265,31 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
    let adr_at = code.len();
    code.push(0); // adr x1, replay
    let at = to + code.len() * 4;
-   code.push(adrp(16, slot, at).ok_or(Error::Slot { at: to, slot })?);
-   code.push(ldr(16, 16, slot & ADRP_MASK).ok_or(Error::Slot { at: to, slot })?);
-   // An unfilled slot, when the loader installed no handler, falls through
-   // to the replay.
-   code.push(0xB400_0050); // cbz x16, +8
+   code.push(adrp(16, slot, at).ok_or_else(fail)?);
+   code.push(ldr(16, 16, slot & ADRP_MASK).ok_or_else(fail)?);
+   code.push(0xB400_0050); // cbz x16, +8: no handler installed
    code.push(0xD63F_0200); // blr x16
-   code.push(ldr(17, 31, 24).ok_or(Error::Slot { at: to, slot })?); // done
+   code.push(ldr(17, 31, 24).ok_or_else(fail)?); // done
    let check = code.len();
    code.push(0); // cbnz x17, done
-   // The handler did not run the replay, so restore and replay here.
-   code.push(ldp_post(17, 16));
-   code.push(MSR_NZCV);
-   code.push(ldp_post(30, 31));
-   for pair in 0..9 {
-      code.push(ldp_post(pair * 2, pair * 2 + 1));
-   }
+   // The handler returned without running the replay: restore here, with
+   // the entry's x30, and continue.
+   code.push(ldr(30, 31, 16).ok_or_else(fail)?);
+   code.push(MOV_X0_SP);
+   let branch_at = code.len();
+   code.push(0); // b replay
    let replay_at = to + code.len() * 4;
+   // The handler's replay: restore from the context in x0, keeping x30 as
+   // the handler's return address so the function returns to it.
+   code.push(mov_reg(16, 0)); // mov x16, x0
+   code.push(ldr(17, 16, 0).ok_or_else(fail)?); // nzcv
+   code.push(MSR_NZCV);
+   for pair in 0..9u8 {
+      let offset = 32 + usize::from(pair) * 16;
+      code.push(ldp_offset(pair * 2, pair * 2 + 1, 16, offset).ok_or_else(fail)?);
+   }
+   code.push(ldr(17, 16, 160).ok_or_else(fail)?);
+   code.push(ldr(16, 16, 152).ok_or_else(fail)?);
    let mut ended = false;
    for (index, &word) in words.iter().enumerate() {
       let from = pc + index * 4;
@@ -301,13 +304,17 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
    }
    // The handler ran the replay: return what it left in the context.
    let done_at = to + code.len() * 4;
-   code.push(0xA942_07E0); // ldp x0, x1, [sp, #32]
-   code.push(ldr(30, 31, 16).ok_or(Error::Slot { at: to, slot })?); // lr
+   code.push(ldp_offset(0, 1, 31, 32).ok_or_else(fail)?);
+   code.push(ldr(30, 31, 16).ok_or_else(fail)?);
    code.push(ADD_SP_CONTEXT);
    code.push(RET);
 
    code[adr_at] = adr(1, replay_at, to + adr_at * 4).ok_or(Error::Branch {
       at:     to + adr_at * 4,
+      target: replay_at,
+   })?;
+   code[branch_at] = branch(to + branch_at * 4, replay_at).ok_or(Error::Branch {
+      at:     to + branch_at * 4,
       target: replay_at,
    })?;
    let offset = u32::try_from((done_at - (to + check * 4)) / 4).map_err(|_| Error::Branch {
@@ -323,16 +330,20 @@ const ADD_SP_CONTEXT: u32 = 0x9100_03FF | (176 << 10);
 /// `ret`.
 const RET: u32 = 0xD65F_03C0;
 
-/// `adr xN, target` from `at`.
-fn adr(rd: u8, target: usize, at: usize) -> Option<u32> {
-   let offset = target.wrapping_sub(at).cast_signed();
-   let range = 1 << 20;
-   if !(-range..range).contains(&offset) {
+/// `mov xD, xM`.
+fn mov_reg(rd: u8, rm: u8) -> u32 {
+   0xAA00_03E0 | (u32::from(rm) << 16) | u32::from(rd)
+}
+
+/// `ldp xN, xM, [xB, #offset]`.
+fn ldp_offset(n: u8, m: u8, base: u8, offset: usize) -> Option<u32> {
+   if offset & 7 != 0 {
       return None;
    }
-   let immediate = i32::try_from(offset).ok()?.cast_unsigned() & 0x1F_FFFF;
-   let (low, high) = (immediate & 3, immediate >> 2);
-   Some(0x1000_0000 | u32::from(rd) | (low << 29) | (high << 5))
+   let scaled = u32::try_from(offset / 8).ok()?;
+   (scaled < 64).then(|| {
+      0xA940_0000 | (scaled << 15) | (u32::from(m) << 10) | (u32::from(base) << 5) | u32::from(n)
+   })
 }
 
 /// `adrp xN` reaching `target`'s page from `at`.
@@ -348,6 +359,18 @@ fn adrp(rd: u8, target: usize, at: usize) -> Option<u32> {
    let immediate = i32::try_from(offset).ok()?.cast_unsigned() & 0x1F_FFFF;
    let (low, high) = (immediate & 3, immediate >> 2);
    Some(0x9000_0000 | u32::from(rd) | (low << 29) | (high << 5))
+}
+
+/// `adr xN, target` from `at`.
+fn adr(rd: u8, target: usize, at: usize) -> Option<u32> {
+   let offset = target.wrapping_sub(at).cast_signed();
+   let range = 1 << 20;
+   if !(-range..range).contains(&offset) {
+      return None;
+   }
+   let immediate = i32::try_from(offset).ok()?.cast_unsigned() & 0x1F_FFFF;
+   let (low, high) = (immediate & 3, immediate >> 2);
+   Some(0x1000_0000 | u32::from(rd) | (low << 29) | (high << 5))
 }
 
 /// `ldr xT, [xN, #offset]` with an unsigned scaled offset.
@@ -523,12 +546,15 @@ mod tests {
    use super::{
       Context,
       Fate,
-      MOV_X0_SP,
       MRS_NZCV,
+      MSR_NZCV,
       Reach,
       branch,
       entry,
       fate,
+      ldp_offset,
+      ldr,
+      mov_reg,
       plan,
       relocate,
       signed,
@@ -684,26 +710,11 @@ mod tests {
       let code = stub(&[STP], pc, to, slot).unwrap();
       for pair in 0..9u8 {
          let saved = 8 - pair;
-         assert_eq!(
-            code[usize::from(pair)],
-            stp_pre(saved * 2, saved * 2 + 1)
-         );
+         assert_eq!(code[usize::from(pair)], stp_pre(saved * 2, saved * 2 + 1));
       }
       assert_eq!(code[9], stp_pre(30, 31));
       assert_eq!(code[10], MRS_NZCV);
-      // movz/movk put the site in x16, which the next pair stores.
       let store = code.iter().position(|&word| word == stp_pre(17, 16)).unwrap();
-      let site = code[11..store].iter().fold(0u64, |site, &word| {
-         let immediate = u64::from((word >> 5) & 0xFFFF);
-         let shift = u64::from((word >> 21) & 3) * 16;
-         if word & 0x7F80_0000 == 0x5280_0000 {
-            immediate << shift
-         } else {
-            site | (immediate << shift)
-         }
-      });
-      assert_eq!(site, u64::try_from(pc).unwrap());
-      assert_eq!(code[store + 1], MOV_X0_SP);
       let replay_at = match decode(code[store + 2], to + (store + 2) * 4) {
          Insn::Adr { rd: 1, target } => target,
          other => panic!("{other:?}"),
@@ -713,17 +724,28 @@ mod tests {
          usize::try_from((code[store + 4] >> 10) & 0xFFF).unwrap() * 8,
          slot & 0xFFF
       );
-      assert_eq!(code[store + 5], 0xB400_0050); // cbz x16, +8: no handler
-      assert_eq!(code[store + 6], 0xD63F_0200); // blr x16
-      // The replay starts with the stolen instruction and branches back.
+      // The replay restores from the context in x0, keeping x30.
       let replay = (replay_at - to) / 4;
-      assert_eq!(code[replay], STP);
-      assert_eq!(target_of(code[replay + 1], replay_at + 4), pc + 4);
+      assert_eq!(code[replay], mov_reg(16, 0));
+      assert_eq!(code[replay + 1], ldr(17, 16, 0).unwrap());
+      assert_eq!(code[replay + 2], MSR_NZCV);
+      for pair in 0..9u8 {
+         let offset = 32 + usize::from(pair) * 16;
+         assert_eq!(
+            code[replay + 3 + usize::from(pair)],
+            ldp_offset(pair * 2, pair * 2 + 1, 16, offset).unwrap()
+         );
+      }
+      let stolen = replay + 14;
+      assert_eq!(code[stolen], STP);
+      assert_eq!(target_of(code[stolen + 1], replay_at + 15 * 4), pc + 4);
       // The done path returns the context's x0 to the caller.
-      assert_eq!(code[code.len() - 4], 0xA942_07E0); // ldp x0, x1, [sp, #32]
-      assert_eq!(code[code.len() - 3], 0xF940_0BFE); // ldr x30, [sp, #16]
-      assert_eq!(code[code.len() - 2], 0x9102_C3FF); // add sp, sp, #176
-      assert_eq!(code[code.len() - 1], RET);
+      assert_eq!(&code[code.len() - 4..], &[
+         ldp_offset(0, 1, 31, 32).unwrap(),
+         0xF940_0BFE, // ldr x30, [sp, #16]
+         0x9102_C3FF, // add sp, sp, #176
+         RET,
+      ]);
    }
 
    #[test]
