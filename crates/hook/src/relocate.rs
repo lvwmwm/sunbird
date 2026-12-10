@@ -248,6 +248,7 @@ const MOV_X16_SP: u32 = 0x9100_03F0;
 /// handler gets its return value in `x0` and hands back the final `x0` and
 /// return address in `x0` and `x1`. The slot holds the enter handler followed
 /// by the leave handler, and is 16-byte aligned.
+#[expect(clippy::too_many_lines, reason = "one block per path through the stub")]
 pub fn detour(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>, Error> {
    let fail = || Error::Slot { at: to, slot };
    if to & 3 != 0 {
@@ -282,6 +283,8 @@ pub fn detour(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u3
    let at = to + code.len() * 4;
    code.push(adrp(16, slot, at).ok_or_else(fail)?);
    code.push(ldr(16, 16, slot & ADRP_MASK).ok_or_else(fail)?);
+   let guard = code.len();
+   code.push(0); // cbz x16, plain: the loader installed nothing yet
    code.push(0xD63F_0200); // blr enter
    let skip_check = code.len();
    code.push(0); // cbz x0, skip
@@ -291,6 +294,15 @@ pub fn detour(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u3
    code.push(ADD_SP_CONTEXT);
    let cont_adr = code.len();
    code.push(0); // adr x30, cont
+   let run_branch = code.len();
+   code.push(0); // b common
+   // Nothing installed: behave exactly like the original function.
+   let plain_at = to + code.len() * 4;
+   code.push(ldr(30, 31, 16).ok_or_else(fail)?);
+   code.push(MOV_X16_SP);
+   restore(&mut code, 16);
+   code.push(ADD_SP_CONTEXT);
+   let common_at = to + code.len() * 4;
    let mut ended = false;
    for (index, &word) in words.iter().enumerate() {
       let from = pc + index * 4;
@@ -323,6 +335,21 @@ pub fn detour(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u3
       at:     to + cont_adr * 4,
       target: cont_at,
    })?;
+   code[run_branch] = branch(to + run_branch * 4, common_at).ok_or(Error::Branch {
+      at:     to + run_branch * 4,
+      target: common_at,
+   })?;
+   let offset = u32::try_from((plain_at - (to + guard * 4)) / 4).map_err(|_| Error::Branch {
+      at:     to + guard * 4,
+      target: plain_at,
+   })?;
+   if offset >= 1 << 19 {
+      return Err(Error::Branch {
+         at:     to + guard * 4,
+         target: plain_at,
+      });
+   }
+   code[guard] = 0xB400_0000 | (offset << 5) | 0x10; // cbz x16
    let offset = u32::try_from((skip_at - (to + skip_check * 4)) / 4).map_err(|_| Error::Branch {
       at:     to + skip_check * 4,
       target: skip_at,
@@ -750,7 +777,7 @@ mod tests {
    /// handler rewrites what it returned.
    #[test]
    fn the_detour_round_trips_through_a_context() {
-      for mode in [Mode::DetourRun, Mode::DetourSkip] {
+      for mode in [Mode::Run, Mode::Skip, Mode::Empty] {
          let mut machine = Machine::new();
          let (site, stub_at, slot, enter, leave, caller) =
             (0x1000, 0x2000, 0x3000, 0x4000, 0x4100, 0x5000);
@@ -762,8 +789,9 @@ mod tests {
          )
          .unwrap();
          machine.load(stub_at, &code);
-         machine.write(slot, 8, enter);
-         machine.write(slot + 8, 8, leave);
+         let installed = mode != Mode::Empty;
+         machine.write(slot, 8, if installed { enter } else { 0 });
+         machine.write(slot + 8, 8, if installed { leave } else { 0 });
          machine.sp = 0x8000;
          machine.x[30] = caller;
          for (reg, value) in machine.x.iter_mut().enumerate().take(18) {
@@ -772,16 +800,17 @@ mod tests {
          machine.nzcv = 0xA000_0000;
          machine.pc = stub_at;
          machine.mode = mode;
-         machine.enter = enter;
-         machine.leave = leave;
+         machine.enter = if installed { enter } else { 0 };
+         machine.leave = if installed { leave } else { 0 };
          machine.returns_at = site + 4;
          machine.caller = caller;
          machine.run(caller);
          assert_eq!(machine.pc, caller, "returned to the caller");
          assert_eq!(machine.sp, 0x8000, "stack balanced");
          let expected = match mode {
-            Mode::DetourRun => 0x1111_0001, // leave added one to the original's x0
-            Mode::DetourSkip => 0x99,       // enter skipped it with a result
+            Mode::Run => 0x1111_0001, // leave added one to the original's x0
+            Mode::Skip => 0x99,       // enter skipped it with a result
+            Mode::Empty => 0x1111_0000, // untouched original
          };
          assert_eq!(machine.x[0], expected);
       }
@@ -790,9 +819,11 @@ mod tests {
    #[derive(Clone, Copy, PartialEq, Eq)]
    enum Mode {
       /// The enter handler asks for the original to run.
-      DetourRun,
+      Run,
       /// The enter handler skips the original with a result.
-      DetourSkip,
+      Skip,
+      /// The loader has installed nothing yet.
+      Empty,
    }
 
    /// Just enough `AArch64` to run a dispatch stub.
@@ -817,7 +848,7 @@ mod tests {
             pc:         0,
             nzcv:       0,
             memory:     vec![0; 0x10000],
-            mode:       Mode::DetourRun,
+            mode:       Mode::Run,
             enter:      0,
             leave:      0,
             returns_at: 0,
@@ -878,12 +909,13 @@ mod tests {
             }
             if self.enter != 0 && self.pc == self.enter {
                match self.mode {
-                  Mode::DetourRun => self.x[0] = 1,
-                  Mode::DetourSkip => {
+                  Mode::Run => self.x[0] = 1,
+                  Mode::Skip => {
                      let context = self.x[0];
                      self.write(context + 32, 8, 0x99); // x0
                      self.x[0] = 0;
                   },
+                  Mode::Empty => {},
                }
                self.pc = self.x[30];
                continue;
