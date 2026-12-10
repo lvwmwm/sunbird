@@ -245,6 +245,12 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
    if to & 3 != 0 {
       return Err(Error::Aligned { at: to });
    }
+   if words.is_empty() {
+      return Err(Error::Replay {
+         at:   pc,
+         what: "no instructions to steal",
+      });
+   }
    let steal = plan(words, pc);
    if steal.len < words.len() {
       return Err(Error::Replay {
@@ -257,7 +263,8 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
    for pair in (0..9).rev() {
       code.push(stp_pre(pair * 2, pair * 2 + 1));
    }
-   code.push(stp_pre(30, 31)); // x30, and done starts zero
+   code.push(0xF81F_0FFE); // str x30, [sp, #-16]!
+   code.push(0xF900_07FF); // str xzr, [sp, #8]: done starts zero
    code.push(MRS_NZCV);
    address(&mut code, 16, pc); // the site
    code.push(stp_pre(17, 16)); // nzcv and the site
@@ -272,25 +279,21 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
    code.push(ldr(17, 31, 24).ok_or_else(fail)?); // done
    let check = code.len();
    code.push(0); // cbnz x17, done
-   // The handler returned without running the replay: restore here, with
-   // the entry's x30, and continue.
-   code.push(ldr(30, 31, 16).ok_or_else(fail)?);
-   code.push(MOV_X0_SP);
+   // The handler left done clear: restore here, free the context frame and
+   // continue the function with its own stack.
+   code.push(ldr(30, 31, 16).ok_or_else(fail)?); // the entry's lr
+   code.push(mov_reg(16, 31)); // mov x16, sp
+   restore(&mut code, 16);
+   code.push(ADD_SP_CONTEXT);
    let branch_at = code.len();
    code.push(0); // b replay
    let replay_at = to + code.len() * 4;
    // The handler's replay: restore from the context in x0, keeping x30 as
-   // the handler's return address so the function returns to it.
+   // the handler's return address so the function returns to it. The
+   // context frame stays, since the handler's own frame is below it.
    code.push(mov_reg(16, 0)); // mov x16, x0
-   code.push(ldr(17, 16, 0).ok_or_else(fail)?); // nzcv
-   code.push(MSR_NZCV);
-   for pair in 0..8u8 {
-      let offset = 32 + usize::from(pair) * 16;
-      code.push(ldp_offset(pair * 2, pair * 2 + 1, 16, offset).ok_or_else(fail)?);
-   }
-   // x16 is the base, so x17 and x16 load last, x16 through itself.
-   code.push(ldr(17, 16, 168).ok_or_else(fail)?);
-   code.push(ldr(16, 16, 160).ok_or_else(fail)?);
+   restore(&mut code, 16);
+   let common = to + code.len() * 4;
    let mut ended = false;
    for (index, &word) in words.iter().enumerate() {
       let from = pc + index * 4;
@@ -314,16 +317,35 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
       at:     to + adr_at * 4,
       target: replay_at,
    })?;
-   code[branch_at] = branch(to + branch_at * 4, replay_at).ok_or(Error::Branch {
+   code[branch_at] = branch(to + branch_at * 4, common).ok_or(Error::Branch {
       at:     to + branch_at * 4,
-      target: replay_at,
+      target: common,
    })?;
    let offset = u32::try_from((done_at - (to + check * 4)) / 4).map_err(|_| Error::Branch {
       at:     to + check * 4,
       target: done_at,
    })?;
+   if offset >= 1 << 19 {
+      return Err(Error::Branch {
+         at:     to + check * 4,
+         target: done_at,
+      });
+   }
    code[check] = 0xB500_0000 | (offset << 5) | 0x11; // cbnz x17
    Ok(code)
+}
+
+/// Restores x0 through x17 and nzcv from the context at `base`, which it
+/// leaves holding x16's saved value.
+fn restore(code: &mut Vec<u32>, base: u8) {
+   code.push(ldr(17, base, 0).unwrap_or_default());
+   code.push(MSR_NZCV);
+   for pair in 0..8u8 {
+      let offset = 32 + usize::from(pair) * 16;
+      code.extend(ldp_offset(pair * 2, pair * 2 + 1, base, offset));
+   }
+   code.push(ldr(17, base, 168).unwrap_or_default());
+   code.push(ldr(16, base, 160).unwrap_or_default());
 }
 
 /// `add sp, sp, #176`, the size of a [`Context`].
@@ -713,8 +735,9 @@ mod tests {
          let saved = 8 - pair;
          assert_eq!(code[usize::from(pair)], stp_pre(saved * 2, saved * 2 + 1));
       }
-      assert_eq!(code[9], stp_pre(30, 31));
-      assert_eq!(code[10], MRS_NZCV);
+      assert_eq!(code[9], 0xF81F_0FFE); // str x30, [sp, #-16]!
+      assert_eq!(code[10], 0xF900_07FF); // str xzr, [sp, #8]
+      assert_eq!(code[11], MRS_NZCV);
       let store = code.iter().position(|&word| word == stp_pre(17, 16)).unwrap();
       let replay_at = match decode(code[store + 2], to + (store + 2) * 4) {
          Insn::Adr { rd: 1, target } => target,
@@ -739,9 +762,8 @@ mod tests {
       }
       assert_eq!(code[replay + 11], ldr(17, 16, 168).unwrap());
       assert_eq!(code[replay + 12], ldr(16, 16, 160).unwrap());
-      let stolen = replay + 13;
-      assert_eq!(code[stolen], STP);
-      assert_eq!(target_of(code[stolen + 1], to + (stolen + 1) * 4), pc + 4);
+      assert_eq!(code[replay + 13], STP);
+      assert_eq!(target_of(code[replay + 14], to + (replay + 14) * 4), pc + 4);
       // The done path returns the context's x0 to the caller.
       assert_eq!(&code[code.len() - 4..], &[
          ldp_offset(0, 1, 31, 32).unwrap(),
