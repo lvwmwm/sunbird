@@ -463,21 +463,31 @@ impl Pool {
          .and_then(|word| <[u8; 4]>::try_from(word).ok())
          .map(u32::from_le_bytes)
          .ok_or_else(|| Error::Host("the Mach-O header is truncated".to_owned()))?;
-      let at = 32usize
+      let header_end = 32usize
          .checked_add(usize::try_from(size).map_err(|_| {
             Error::Host("the load commands are too large".to_owned())
          })?)
          .ok_or_else(|| Error::Host("the load commands are too large".to_owned()))?
          .next_multiple_of(4);
-      let end = file.payload_start();
+      let payload = file.payload_start();
       let padding = data
-         .get(at..end)
-         .ok_or_else(|| Error::Host(format!("no padding between {at:#x} and {end:#x}")))?;
+         .get(header_end..payload)
+         .ok_or_else(|| {
+            Error::Host(format!("no padding between {header_end:#x} and {payload:#x}"))
+         })?;
       if padding.iter().any(|&byte| byte != 0) {
          return Err(Error::Host(
             "the load-command padding is not empty".to_owned(),
          ));
       }
+      // The pool works in link addresses, which differ from file offsets
+      // when __TEXT is not mapped at its file offset.
+      let at = file
+         .address(header_end)
+         .ok_or_else(|| Error::Host(format!("{header_end:#x} is outside __TEXT")))?;
+      let end = file
+         .address(payload)
+         .ok_or_else(|| Error::Host(format!("{payload:#x} is outside __TEXT")))?;
       let (slot, slot_end) = file
          .free()
          .iter()
@@ -575,7 +585,7 @@ impl Pool {
    /// Writes the site table at the end of the padding: entries, then the
    /// count and [`relocate::SITES_MAGIC`], so a runtime can read it back
    /// without locating patched code.
-   pub fn finish(&mut self, data: &mut [u8]) -> Result<(), Error> {
+   pub fn finish(self, data: &mut [u8]) -> Result<(), Error> {
       let size = 16 + self.sites.len() * relocate::SITE_SIZE;
       let start = self
          .end

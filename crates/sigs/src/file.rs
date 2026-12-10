@@ -283,6 +283,17 @@ impl MachOFile<'_> {
          })
    }
 
+   /// Link address of a file offset in `__TEXT`, when it has one.
+   #[must_use]
+   pub fn address(&self, offset: usize) -> Option<usize> {
+      let (addr, fileoff, size) = self.text_segment;
+      let end = fileoff.checked_add(size)?;
+      if offset < fileoff || offset >= end {
+         return None;
+      }
+      addr.checked_add(offset - fileoff)
+   }
+
    /// `(vmaddr, size)` of unused space at the end of each writable segment
    /// that stays writable at runtime, past every section.
    #[must_use]
@@ -443,6 +454,7 @@ impl<'a> MachOFile<'a> {
                // `__DATA_CONST` is read-only once dyld applies its fixups.
                if initprot & macho::VM_PROT_WRITE.0 != 0
                   && segment.name() != b"__DATA_CONST"
+                  && segment.name() != b"__AUTH_CONST"
                   && used < limit
                {
                   free.push((used, limit - used));
