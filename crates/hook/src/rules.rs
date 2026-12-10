@@ -91,12 +91,47 @@ impl Rule {
    }
 }
 
+/// The rules of one seam, in registration order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rules {
+   rules: Vec<Option<Rule>>,
+}
+
+impl Rules {
+   #[must_use]
+   pub const fn new() -> Self {
+      Self { rules: Vec::new() }
+   }
+
+   /// Adds `rule` and returns the id that removes it.
+   pub fn push(&mut self, rule: Rule) -> usize {
+      self.rules.push(Some(rule));
+      self.rules.len() - 1
+   }
+
+   /// Removes the rule `id`, if it is still there.
+   pub fn remove(&mut self, id: usize) -> Option<Rule> {
+      self.rules.get_mut(id)?.take()
+   }
+
+   /// Applies every matching rule in order, stopping at the first answer.
+   pub fn apply(&self, context: &mut Context) -> Decision {
+      for rule in self.rules.iter().flatten() {
+         if let Some(Decision::Answer(answer)) = rule.apply(context) {
+            return Decision::Answer(answer);
+         }
+      }
+      Decision::Run
+   }
+}
+
 #[cfg(test)]
 mod tests {
    use super::{
       Decision,
       Field,
       Rule,
+      Rules,
    };
    use crate::relocate::Context;
 
@@ -148,6 +183,27 @@ mod tests {
          rule.apply(&mut context()),
          Some(Decision::Answer(0xFF))
       );
+   }
+
+   #[test]
+   fn rules_apply_in_order_and_the_first_answer_wins() {
+      let mut rules = Rules::new();
+      let first = rules.push(Rule {
+         when:  vec![(Field::X(0), 1)],
+         write: vec![(Field::X(1), 2)],
+         ..Rule::default()
+      });
+      rules.push(Rule {
+         when:   vec![(Field::X(0), 1)],
+         skip:   true,
+         answer: 9,
+      });
+      let mut context = context();
+      context.x[0] = 1;
+      assert_eq!(rules.apply(&mut context), Decision::Answer(9));
+      assert_eq!(context.x[1], 2, "the earlier write still applied");
+      assert!(rules.remove(first).is_some());
+      assert!(rules.remove(first).is_none());
    }
 
    #[test]
