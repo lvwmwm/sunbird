@@ -96,7 +96,8 @@ pub fn slots(image: &Image<'_>) -> Vec<Slot> {
    slots
 }
 
-/// The address ranges of executable segments, sorted.
+/// The address ranges of executable segments, sorted and merged, since
+/// ELF loads can overlap at page boundaries.
 fn code_ranges(image: &Image<'_>) -> Vec<(usize, usize)> {
    let mut ranges = image
       .segments
@@ -105,7 +106,14 @@ fn code_ranges(image: &Image<'_>) -> Vec<(usize, usize)> {
       .map(|segment| (segment.addr, segment.addr + segment.bytes.len()))
       .collect::<Vec<_>>();
    ranges.sort_unstable();
-   ranges
+   let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+   for (start, end) in ranges {
+      match merged.last_mut() {
+         Some(last) if start <= last.1 => last.1 = last.1.max(end),
+         _ => merged.push((start, end)),
+      }
+   }
+   merged
 }
 
 /// Whether `addr` falls in one of the sorted `ranges`.
@@ -163,9 +171,10 @@ impl Seams {
    ///
    /// As for [`Seams::swap`], with the values that were there before.
    pub unsafe fn restore(&mut self, image: &Image<'static>) -> Result<(), crate::Error> {
-      while let Some(installed) = self.installed.pop() {
+      while let Some(installed) = self.installed.last() {
          // SAFETY: forwarded from the caller, with the value the slot held.
          unsafe { image.swap_words(&[(installed.at, installed.previous)])? };
+         self.installed.pop();
       }
       Ok(())
    }

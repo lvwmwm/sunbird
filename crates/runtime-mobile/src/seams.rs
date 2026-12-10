@@ -158,12 +158,18 @@ pub fn install() {
    let seams = enumerate()
       .into_iter()
       .map(|(id, method)| {
-         // SAFETY: the method belongs to a live class in this process.
+         // SAFETY: the method belongs to a live class in this process, and
+         // the runtime may have no type encoding for it.
          let method_ptr = method as Method;
          let (original, types) = unsafe {
+            let types = method_getTypeEncoding(method_ptr);
             (
                method_getImplementation(method_ptr),
-               CStr::from_ptr(method_getTypeEncoding(method_ptr)),
+               if types.is_null() {
+                  String::new()
+               } else {
+                  CStr::from_ptr(types).to_string_lossy().into_owned()
+               },
             )
          };
          (
