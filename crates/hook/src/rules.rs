@@ -195,6 +195,7 @@ mod tests {
       });
       rules.push(Rule {
          when:   vec![(Field::X(0), 1)],
+         write:  Vec::new(),
          skip:   true,
          answer: 9,
       });
