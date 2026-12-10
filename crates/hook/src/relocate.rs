@@ -258,7 +258,8 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
       });
    }
    let mut code = Vec::new();
-   for pair in 0..9 {
+   // Pushed high to low so that `Context::x` reads x0 first.
+   for pair in (0..9).rev() {
       code.push(stp_pre(pair * 2, pair * 2 + 1));
    }
    code.push(stp_pre(30, 31)); // x30, and done starts zero
@@ -282,7 +283,7 @@ pub fn stub(words: &[u32], pc: usize, to: usize, slot: usize) -> Result<Vec<u32>
    code.push(ldp_post(17, 16));
    code.push(MSR_NZCV);
    code.push(ldp_post(30, 31));
-   for pair in (0..9).rev() {
+   for pair in 0..9 {
       code.push(ldp_post(pair * 2, pair * 2 + 1));
    }
    let replay_at = to + code.len() * 4;
@@ -682,7 +683,11 @@ mod tests {
       let (pc, to, slot) = (0x047d_8aac, 0x30f0, 0x59e_2258);
       let code = stub(&[STP], pc, to, slot).unwrap();
       for pair in 0..9u8 {
-         assert_eq!(code[usize::from(pair)], stp_pre(pair * 2, pair * 2 + 1));
+         let saved = 8 - pair;
+         assert_eq!(
+            code[usize::from(pair)],
+            stp_pre(saved * 2, saved * 2 + 1)
+         );
       }
       assert_eq!(code[9], stp_pre(30, 31));
       assert_eq!(code[10], MRS_NZCV);
