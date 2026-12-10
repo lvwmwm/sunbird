@@ -179,7 +179,7 @@ pub fn install() {
             Seam {
                method,
                original,
-               types: types.to_string_lossy().into_owned(),
+               types,
             },
          )
       })

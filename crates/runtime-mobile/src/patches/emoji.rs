@@ -205,7 +205,7 @@ mod check {
          INTENTION.store(usize::try_from(found.aux).unwrap_or(0), Ordering::Release);
          match crate::seams::install_dispatch(image, found.site, dispatched_enter, dispatched_leave) {
             Ok(previous) => {
-               log::info!("emoji check: dispatch handler over {previous:#x}");
+               log::info!("emoji check: dispatch handler over {:#x}", previous[0]);
                return None;
             },
             Err(err) => log::warn!("emoji check: {err}"),
