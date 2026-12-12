@@ -12,7 +12,7 @@ in
     name = "ios-loader";
     profile = "release";
     cargoExtraArgs = "--locked --target aarch64-apple-ios -p phoenix-loader";
-    env.IPHONEOS_DEPLOYMENT_TARGET = "18.0";
+    env.IPHONEOS_DEPLOYMENT_TARGET = "16.0";
     loader = "aarch64-apple-ios/release/libphoenix.dylib";
     buildPhaseCargoCommand = ''
       cargoWithProfile clippy $cargoExtraArgs

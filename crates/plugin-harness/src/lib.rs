@@ -10,6 +10,7 @@ mod app;
 mod cache;
 mod calls;
 mod discord;
+mod live;
 mod probe;
 mod recorder;
 mod server;
@@ -41,6 +42,7 @@ pub use discord::{
    Device,
    Reply,
 };
+pub use live::Live;
 pub use probe::{
    Report,
    buttons,

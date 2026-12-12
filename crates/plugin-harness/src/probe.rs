@@ -50,6 +50,8 @@ pub enum Error {
    Shape { path: String },
    #[error("buttons are pressed only on the harness's account, and this one is in server {server}")]
    Real { server: String },
+   #[error("{what} did not happen in {seconds} seconds")]
+   Never { what: &'static str, seconds: u64 },
    #[error("the test server is not set up: {missing}")]
    Fixture { missing: String },
    #[error("{step} did not finish in {} seconds", SCRIPT.as_secs())]
@@ -64,6 +66,13 @@ pub struct Report {
    pub notes:    Vec<String>,
 }
 
+impl Report {
+   pub fn take(&mut self, other: Self) {
+      self.failures.extend(other.failures);
+      self.notes.extend(other.notes);
+   }
+}
+
 #[derive(Deserialize)]
 struct Patch {
    name:  String,
@@ -76,10 +85,10 @@ struct Health {
 }
 
 #[derive(Deserialize)]
-struct Plugin {
-   name:     String,
-   enabled:  bool,
-   error:    Option<String>,
+pub struct Plugin {
+   name:                String,
+   pub enabled:  bool,
+   pub error:    Option<String>,
    #[serde(default)]
    settings: Vec<Held>,
 }
@@ -98,7 +107,7 @@ const CROWD: usize = 12;
 const WAIT: Duration = Duration::from_secs(40);
 
 /// One request to the debug shell at `shell`, and the body of its answer.
-fn ask(shell: &str, token: &str, method: &str, path: &str, body: &[u8]) -> Result<String, Error> {
+pub fn ask(shell: &str, token: &str, method: &str, path: &str, body: &[u8]) -> Result<String, Error> {
    let failed = |source| {
       Error::Io {
          path: path.to_owned(),
@@ -238,7 +247,7 @@ const API: &str = "https://discord.com/api/v10";
 
 const SCRIPT: Duration = Duration::from_secs(20);
 /// How long the client gets to take in a message or an ack.
-const SETTLE: Duration = Duration::from_secs(4);
+pub const SETTLE: Duration = Duration::from_secs(4);
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -357,9 +366,9 @@ struct Press {
 }
 
 #[derive(Serialize)]
-struct Set<'a> {
-   key:   &'a str,
-   value: Chosen,
+pub struct Set<'a> {
+   pub key:   &'a str,
+   pub value: Chosen,
 }
 
 /// Checks the read-all plugin on the client at `shell` against its tests on

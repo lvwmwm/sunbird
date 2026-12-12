@@ -105,19 +105,26 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import json
 
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_open_port(443)
     machine.succeed("loginctl enable-linger alice")
     machine.wait_for_file("/run/user/1000/bus")
 
-    machine.succeed("${as} sh -c 'printf check | gnome-keyring-daemon --unlock --components=secrets'")
+    # One daemon under the user manager, in place of any the bus started with no password. A
+    # second one left the tokens locked on a busy builder, and Discord then came up signed out.
+    machine.succeed(
+        "${as} systemd-run --user --unit=keyring ${pkgs.runtimeShell} -c"
+        " 'printf check | ${pkgs.gnome-keyring}/bin/gnome-keyring-daemon --replace --foreground --unlock --components=secrets'"
+    )
+    machine.wait_until_succeeds("${as} busctl --user status org.freedesktop.secrets", timeout=60)
     for service in ["com.discord.libdiscord.storage", "com.discord.libdiscord.storage.integrated"]:
         for name in ["1:token", "multi:1:token"]:
             machine.succeed(
                 f"${as} sh -c 'printf %070d 0 | secret-tool store --label={name} application rust-keyring service {service} target default username {name}'"
             )
+    held = "${as} secret-tool lookup application rust-keyring service com.discord.libdiscord.storage target default username 1:token"
+    machine.succeed(f"{held} | grep -q 0")
     machine.succeed("${as} mkdir /home/alice/discord")
     machine.succeed("${as} plugin-harness sign-in /home/alice/discord")
     machine.succeed("${as} mkdir -p /home/alice/discord/sunbird/plugins")
@@ -131,42 +138,12 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_file("/run/user/1000/wayland-1")
     machine.succeed("${as} sh -c 'discord-with-sunbird > /home/alice/discord.log 2>&1 &'")
 
-    machine.wait_for_open_port(4242, timeout=180)
-    machine.sleep(20)
-    print(machine.succeed("grep -i -E 'phoenix (WARN|ERROR)|warn\\]' /home/alice/discord.log | cut -c1-300 || true"))
-    token = machine.succeed("cat /home/alice/discord/sunbird/debug-shell-token").strip()
-    listed = json.loads(machine.succeed(f"curl -fsS -H 'X-Sunbird-Token: {token}' http://127.0.0.1:4242/plugins"))
-    started = [plugin["name"] for plugin in listed if plugin["enabled"] and not plugin["error"]]
-    print(f"{len(started)} of {len(listed)} plugins started")
-    assert len(started) > 40, "the built plugins did not load"
-    probe = f"SUNBIRD_DEBUG_TOKEN={token} plugin-harness probe 127.0.0.1:4242"
-    print(machine.succeed(probe))
-
-    def command(request):
-        asked = f"curl -fsS -H 'X-Sunbird-Token: {token}' -d '{json.dumps(request)}' http://127.0.0.1:4242/commands"
-        return json.loads(machine.succeed(asked))["ok"]
-
-    server = command({"type": "list_guilds"})[0]["id"]
-    channel = command({"type": "list_channels", "guild_id": server})[0]["id"]
-    # A second start hands its link to the running client, which opens the channel.
-    machine.succeed(
-        f"${as} sh -c 'discord-with-sunbird discord://-/channels/{server}/{channel} > /dev/null 2>&1 &'"
+    machine.succeed(f"{held} | grep -q 0")
+    print(
+        machine.succeed(
+            "${as} plugin-harness live 127.0.0.1:4242 /home/alice/discord 127.0.0.1:8080 discord-with-sunbird ${plugins}/plugins/canary.wasm"
+            " || { grep -i -E 'phoenix (WARN|ERROR)|warn\\]' /home/alice/discord.log | cut -c1-300; false; }"
+        )
     )
-    machine.sleep(10)
-    print(machine.succeed(f"{probe} canary ${plugins}/plugins/canary.wasm"))
-    print(machine.succeed(f"{probe} buttons"))
-
-    def pushed(change, name, content=""):
-        machine.succeed(f"curl -fsS -X POST --data-binary @- http://127.0.0.1:8080/harness/{change} <<'SAID'\n{content}\nSAID")
-        seen = f"curl -fsS -H 'X-Sunbird-Token: {token}' 'http://127.0.0.1:4242/events?match={name}'"
-        machine.wait_until_succeeds(f"{seen} | grep -q {name}", timeout=20)
-
-    # What plugins that rewrite, colour or hide messages have to take without an error.
-    for content in ["", "pushed by the harness", "x" * 4000, "**bold** ||spoiler|| `code` <@1> @everyone <#1> <:name:1>", "https://example.com/a.gif\nhttps://example.com/b.png", "\u202e\U0001f600 \u0627\u0644\u0639\u0631\u0628\u064a\u0629"]:
-        pushed("say", "MESSAGE_CREATE", content)
-    pushed("edit", "MESSAGE_UPDATE", "edited by the harness")
-    pushed("delete", "MESSAGE_DELETE")
-    machine.sleep(3)
-    print(machine.succeed(probe))
   '';
 }
