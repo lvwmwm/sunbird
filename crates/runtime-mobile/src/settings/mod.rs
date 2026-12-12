@@ -98,10 +98,9 @@ const ICON_FILE: &str = icon("res://ic_mana_file_up", "res://ic_mana_image_file_
 const ICON_THEMES: &str = icon("res://ic_mana_paint_palette", "res://ic_mana_paintbrush_thick");
 const ICON_SETTINGS: &str = icon("res://ic_mana_settings", "res://ic_mana_settings_circle");
 const ICON_SEARCH: &str = "res://ic_mana_magnifying_glass";
-const ICON_FILTER: &str = "res://ic_mana_filters_horizontal";
 
 /// Which plugins the Plugins page lists.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PluginFilter {
    All,
    Enabled,
@@ -109,13 +108,7 @@ enum PluginFilter {
 }
 
 impl PluginFilter {
-   const fn next(self) -> Self {
-      match self {
-         Self::All => Self::Enabled,
-         Self::Enabled => Self::Disabled,
-         Self::Disabled => Self::All,
-      }
-   }
+   const ALL: [Self; 3] = [Self::All, Self::Enabled, Self::Disabled];
 
    const fn label(self) -> &'static str {
       match self {
@@ -135,7 +128,7 @@ impl PluginFilter {
 }
 
 /// Which catalog entries the Plugin Catalog page lists.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CatalogFilter {
    All,
    Supported,
@@ -143,13 +136,7 @@ enum CatalogFilter {
 }
 
 impl CatalogFilter {
-   const fn next(self) -> Self {
-      match self {
-         Self::All => Self::Supported,
-         Self::Supported => Self::Unsupported,
-         Self::Unsupported => Self::All,
-      }
-   }
+   const ALL: [Self; 3] = [Self::All, Self::Supported, Self::Unsupported];
 
    const fn label(self) -> &'static str {
       match self {
@@ -218,10 +205,10 @@ enum Press {
    ToggleRemoteShell,
    /// Switches between the stable and prerelease update channels.
    ToggleChannel,
-   /// Cycles the Plugins page's All/Enabled/Disabled filter.
-   CyclePluginFilter,
-   /// Cycles the Plugin Catalog page's All/Supported/Unsupported filter.
-   CycleCatalogFilter,
+   /// The Plugins page's All/Enabled/Disabled filter, picked from its chips.
+   SetPluginFilter(PluginFilter),
+   /// The Plugin Catalog page's All/Supported/Unsupported filter.
+   SetCatalogFilter(CatalogFilter),
    Back,
 }
 

@@ -294,7 +294,7 @@ impl Settings {
          },
          Job::Press(Press::EditCode(index)) => self.open_page(PageKind::Code(index)),
          Job::Press(Press::OpenDiscordUpdate) => self.open_page(PageKind::DiscordUpdate),
-         Job::Press(Press::CyclePluginFilter | Press::CycleCatalogFilter) => {
+         Job::Press(Press::SetPluginFilter(_) | Press::SetCatalogFilter(_)) => {
             self.rerender_all(None)
          },
          Job::Press(

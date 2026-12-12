@@ -37,7 +37,7 @@ pub const RED: i64 = 0xFFDA_373C;
 pub const WHITE: i64 = 0xFFFF_FFFF;
 /// The settings rows' translucent surface and the track under a bar, as the
 /// captured dark layouts have them; [`template_color`] maps them for light.
-const SURFACE: i64 = 0x1497_979F;
+pub const SURFACE: i64 = 0x1497_979F;
 const TRACK: i64 = 0x1F97_979F;
 /// Damped past critical (2 * sqrt(200) is about 28.3), so a bar eases into
 /// each new width without overshooting and never moves back.

@@ -16,7 +16,6 @@ use crate::settings::{
    Field,
    ICON_CONSOLE,
    ICON_FILE,
-   ICON_FILTER,
    ICON_PLUGIN,
    ICON_RELOAD,
    ICON_SEARCH,
@@ -27,6 +26,7 @@ use crate::settings::{
       BLURPLE,
       GREEN,
       RED,
+      SURFACE,
       badge,
       bar,
       card,
@@ -45,6 +45,7 @@ use crate::settings::{
       button_row,
       section,
       switch_row,
+      switch_widget,
       text_field,
       value_row,
    },
@@ -78,38 +79,61 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
    ]
 }
 
-/// The Plugins page: search, the All/Enabled/Disabled filter, then every
-/// plugin with its switch.
+/// The Plugins page: search, the All/Enabled/Disabled chips, then a card per
+/// plugin.
 pub fn plugins_sections(plugins: &[PluginInfo], query: &str, filter: PluginFilter) -> Vec<Tree> {
-   vec![
-      search_and_filter(
-         Field::PluginSearch,
-         query,
-         "Search plugins",
-         filter.label(),
-         Press::CyclePluginFilter,
-      ),
-      section("Plugins", plugin_rows(plugins, query, filter)),
-   ]
+   let mut sections = vec![search_and_filter(
+      Field::PluginSearch,
+      query,
+      "Search plugins",
+      filter_chips(&PluginFilter::ALL.map(|option| {
+         (
+            option.label(),
+            option == filter,
+            Press::SetPluginFilter(option),
+         )
+      })),
+   )];
+   if plugins.is_empty() {
+      sections.push(section("Plugins", vec![button_row(
+         "No plugins found",
+         ICON_PLUGIN,
+         None,
+         false,
+      )]));
+   } else {
+      sections.extend(
+         plugins
+            .iter()
+            .enumerate()
+            .map(|(index, plugin)| plugin_card(index, plugin, query, filter)),
+      );
+   }
+   sections
 }
 
-/// A search box over the row that cycles a page's filter.
-fn search_and_filter(
-   field: Field,
-   query: &str,
-   placeholder: &str,
-   filter: &str,
-   press: Press,
-) -> Tree {
+/// A search box over a row of filter chips.
+fn search_and_filter(field: Field, query: &str, placeholder: &str, chips: Tree) -> Tree {
    section("", vec![
       text_field(field, Some(ICON_SEARCH), placeholder, query, InputKind::Text),
-      button_row(
-         &format!("Filter: {filter}"),
-         ICON_FILTER,
-         Some(press),
-         false,
-      ),
+      chips,
    ])
+}
+
+/// One pill per filter option, the selected one in Discord's blurple.
+fn filter_chips(chips: &[(&str, bool, Press)]) -> Tree {
+   let chips: Vec<Tree> = chips
+      .iter()
+      .map(|&(label, selected, press)| {
+         let mut chip = pill(label, press);
+         if !selected {
+            chip.set(prop!("background"), Some(Value::I64(SURFACE)));
+            chip.set(prop!("activeBackground"), Some(Value::I64(SURFACE)));
+         }
+         chip
+      })
+      .collect();
+   row(6.0, chips)
 }
 
 /// Whether `query` appears in `name` or `description`, ignoring case.
@@ -120,45 +144,53 @@ fn matches(query: &str, name: &str, description: Option<&str>) -> bool {
       || description.unwrap_or("").to_lowercase().contains(&query)
 }
 
-fn plugin_rows(plugins: &[PluginInfo], query: &str, filter: PluginFilter) -> Vec<Tree> {
-   if plugins.is_empty() {
-      return vec![button_row("No plugins found", ICON_PLUGIN, None, false)];
+/// A plugin's card: its icon and name over the state line, its native switch,
+/// and the description. Pressing the card opens the plugin's page.
+fn plugin_card(index: usize, plugin: &PluginInfo, query: &str, filter: PluginFilter) -> Tree {
+   // Cards stay in the tree, hidden when filtered out, so typing in the
+   // search box patches props instead of rebuilding the page and losing the
+   // box's focus.
+   let shown = filter.keeps(plugin)
+      && matches(query, &plugin.name, plugin.header.description.as_deref());
+   let supported = plugin.state.supported();
+   let subtitle = plugin
+      .state
+      .error()
+      .map(|error| format!("Failed: {error}"))
+      .unwrap_or_else(|| status_line(plugin));
+   let mut trailing = supported
+      .then(|| switch_widget(plugin.state.is_on(), Press::Toggle(index)));
+   if let Some(switch) = &mut trailing {
+      switch.set(prop!("accessibilityHidden"), Some(Value::Bool(false)));
+      switch.set(
+         prop!("accessibilityLabel"),
+         Some(text(&format!("Toggle {}", plugin.name))),
+      );
    }
-   plugins
-      .iter()
-      .enumerate()
-      .map(|(index, plugin)| {
-         // Every plugin keeps its row, hidden when filtered out, so typing in
-         // the search box patches props instead of rebuilding the page and
-         // losing the box's focus.
-         let shown = filter.keeps(plugin)
-            && matches(query, &plugin.name, plugin.header.description.as_deref());
-         let mut row = if !plugin.state.supported() {
-            button_row(
-               &format!("{} (Unsupported)", plugin.name),
-               ICON_PLUGIN,
-               Some(Press::OpenPlugin(index)),
-               true,
-            )
+   let mut kids = vec![heading(
+      badge(
+         if supported {
+            BLURPLE
          } else {
-            let subtitle = plugin
-               .state
-               .error()
-               .map(|error| format!("Failed: {error}"))
-               .unwrap_or_else(|| status_line(plugin));
-            switch_row(
-               Some(ICON_PLUGIN),
-               &plugin.name,
-               Some(subtitle.as_str()),
-               plugin.state.is_on(),
-               Press::OpenPlugin(index),
-               Press::Toggle(index),
-            )
-         };
-         row.set(prop!("hidden"), Some(Value::Bool(!shown)));
-         row
-      })
-      .collect()
+            Color::Muted.argb()
+         },
+         40.0,
+         ICON_PLUGIN,
+      ),
+      &plugin.name,
+      &subtitle,
+      trailing,
+   )];
+   if let Some(description) = &plugin.header.description {
+      kids.push(line(description, Color::Muted.argb()));
+   }
+   let mut card = card(kids);
+   card.press = Some(Press::OpenPlugin(index));
+   card.set(Prop::ON, Some(Value::Arr(vec![text("press")])));
+   card.set(Prop::ROLE, Some(text("button")));
+   card.set(Prop::ACCESSIBILITY_LABEL, Some(text(&plugin.name)));
+   card.set(prop!("hidden"), Some(Value::Bool(!shown)));
+   card
 }
 
 /// A plugin row's line: whether it runs, then its version and author.
@@ -515,8 +547,13 @@ pub fn install_sections(
          Field::CatalogSearch,
          query,
          "Search plugins",
-         filter.label(),
-         Press::CycleCatalogFilter,
+         filter_chips(&CatalogFilter::ALL.map(|option| {
+            (
+               option.label(),
+               option == filter,
+               Press::SetCatalogFilter(option),
+            )
+         })),
       ),
       section(
          "From Sunbird",

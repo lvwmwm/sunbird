@@ -126,6 +126,17 @@ fn submit(field: Field) {
 }
 
 fn press(pressed: Press) {
+   if matches!(
+      pressed,
+      Press::Toggle(_)
+         | Press::Setting(..)
+         | Press::ToggleStaff
+         | Press::ToggleRemoteShell
+         | Press::ToggleChannel
+         | Press::ToggleTheme(_)
+   ) {
+      crate::haptic::impact();
+   }
    match pressed {
       Press::PickFile => crate::picker::pick(crate::settings::picked),
       Press::PickTheme => crate::picker::pick(crate::settings::picked_theme),
@@ -213,16 +224,8 @@ fn press(pressed: Press) {
          phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
       },
       Press::ToggleChannel => toggle_channel(),
-      Press::CyclePluginFilter => {
-         let mut state = settings();
-         let next = state.plugin_filter.next();
-         state.plugin_filter = next;
-      },
-      Press::CycleCatalogFilter => {
-         let mut state = settings();
-         let next = state.catalog_filter.next();
-         state.catalog_filter = next;
-      },
+      Press::SetPluginFilter(filter) => settings().plugin_filter = filter,
+      Press::SetCatalogFilter(filter) => settings().catalog_filter = filter,
       Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
       Press::StartDiscordUpdate => {
          #[cfg(target_os = "android")]

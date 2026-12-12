@@ -228,18 +228,27 @@ pub fn switch_row(
          None => column.kids.truncate(1),
       }
    }
-   if let Some(track) = row.kids.get_mut(2).and_then(|wrap| wrap.kids.get_mut(0)) {
-      track.press = Some(toggle);
-      let (track_worklet, knob_worklet) = super::batch::switch_worklets();
-      animate(track, track_worklet, &layouts.track_off, on);
-      if let Some(knob) = track.kids.get_mut(0) {
-         animate(knob, knob_worklet, &layouts.knob_off, on);
-      }
+   if let Some(wrap) = row.kids.get_mut(2) {
+      wrap.kids = vec![switch_widget(on, toggle)];
    }
    if icon.is_none() {
       row.kids.remove(0);
    }
    root
+}
+
+/// The native switch on its own: Phoenix's track and knob, springing between
+/// states and running `toggle` when pressed.
+pub fn switch_widget(on: bool, toggle: Press) -> Tree {
+   let layouts = templates();
+   let mut track = Tree::from_template(&layouts.track_off);
+   track.press = Some(toggle);
+   let (track_worklet, knob_worklet) = super::batch::switch_worklets();
+   animate(&mut track, track_worklet, &layouts.track_off, on);
+   if let Some(knob) = track.kids.first_mut() {
+      animate(knob, knob_worklet, &layouts.knob_off, on);
+   }
+   track
 }
 
 /// Gives a switch part built from the "on" template the props for `on` and a
