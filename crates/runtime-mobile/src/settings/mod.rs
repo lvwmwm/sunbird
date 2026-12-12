@@ -84,11 +84,15 @@ const ICON_UNINSTALL: &str = "res://ic_mana_puzzle_piece_minus";
 const ICON_CONSOLE: &str = "res://ic_mana_angle_brackets";
 const ICON_FILE: &str = "res://ic_mana_image_file_up";
 const ICON_THEMES: &str = "res://ic_mana_paintbrush_thick";
+const ICON_SETTINGS: &str = "res://ic_mana_settings_circle";
 /// Plugins are named by their index in [`phoenix_runtime::plugins`] as of the
 /// last render, which every install follows with a fresh one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Press {
    OpenMain,
+   OpenGeneral,
+   OpenPlugins,
+   OpenUpdater,
    OpenConsole,
    OpenInstall,
    OpenPlugin(usize),
@@ -138,6 +142,9 @@ enum Press {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PageKind {
    Main,
+   General,
+   Plugins,
+   Updater,
    Console,
    Install,
    Plugin(usize),

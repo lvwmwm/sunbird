@@ -209,6 +209,9 @@ fn press(pressed: Press) {
          crate::discord_update::start();
       },
       Press::OpenMain
+      | Press::OpenGeneral
+      | Press::OpenPlugins
+      | Press::OpenUpdater
       | Press::OpenThemes
       | Press::OpenConsole
       | Press::OpenPlugin(_)

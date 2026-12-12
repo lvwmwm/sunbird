@@ -17,6 +17,7 @@ use crate::settings::{
    ICON_FILE,
    ICON_PLUGIN,
    ICON_RELOAD,
+   ICON_SETTINGS,
    ICON_THEMES,
    Press,
    cards::{
@@ -52,72 +53,105 @@ use crate::settings::{
 };
 
 pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
-   let rows = if plugins.is_empty() {
-      vec![button_row("No plugins found", ICON_PLUGIN, None, false)]
-   } else {
-      plugins
-         .iter()
-         .enumerate()
-         .map(|(index, plugin)| {
-            if !plugin.state.supported() {
-               return button_row(
-                  &format!("{} (Unsupported)", plugin.name),
-                  ICON_PLUGIN,
-                  Some(Press::OpenPlugin(index)),
-                  true,
-               );
-            }
-            let subtitle = plugin
-               .state
-               .error()
-               .map(|error| format!("Failed: {error}"))
-               .or_else(|| plugin.header.description.clone());
-            switch_row(
-               Some(ICON_PLUGIN),
-               &plugin.name,
-               subtitle.as_deref(),
-               plugin.state.is_on(),
-               Press::OpenPlugin(index),
-               Press::Toggle(index),
-            )
-         })
-         .collect()
-   };
-   let enabled = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
-   let actions = section("", vec![
+   let rows = vec![
+      button_row("General", ICON_SETTINGS, Some(Press::OpenGeneral), true),
+      button_row("Plugins", ICON_PLUGIN, Some(Press::OpenPlugins), true),
+      button_row("Themes", ICON_THEMES, Some(Press::OpenThemes), true),
       button_row(
-         "Check for updates",
-         ICON_RELOAD,
-         Some(Press::CheckUpdates),
+         "Plugin Catalog",
+         ICON_FILE,
+         Some(Press::OpenInstall),
          true,
       ),
-      button_row("Install plugin", ICON_FILE, Some(Press::OpenInstall), true),
-      button_row("Themes", ICON_THEMES, Some(Press::OpenThemes), true),
+      button_row("Updater", ICON_RELOAD, Some(Press::OpenUpdater), true),
       button_row("Console", ICON_CONSOLE, Some(Press::OpenConsole), true),
-   ]);
-   std::iter::once(actions)
-      .chain(updates_section())
-      .chain(channel_section())
-      .chain([
-         section("Plugins", rows),
-         debug_section(),
-         section("About", vec![
-            value_row("Version", phoenix_runtime::update::VERSION),
-            value_row("Runtime", "rquickjs"),
-            value_row("Gateway hooks", "registry pointer swap"),
-            // iOS hooks nothing inline: it swaps the bridge's vtable slots.
-            value_row(
-               "Hook library",
-               if cfg!(target_os = "ios") {
-                  "vtable slot swap"
-               } else {
-                  "ShadowHook"
-               },
-            ),
-            value_row("Enabled", &format!("{enabled} of {}", plugins.len())),
-         ]),
-      ])
+   ];
+   vec![hero(plugins), section("", rows)]
+}
+
+/// The card above the rows: which Sunbird this is and how many plugins run.
+fn hero(plugins: &[PluginInfo]) -> Tree {
+   let enabled = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
+   card(vec![heading(
+      badge(BLURPLE, 44.0, ICON_SETTINGS),
+      "Sunbird",
+      &format!("{} of {} plugins on", enabled, plugins.len()),
+      None,
+   )])
+}
+
+/// The General page: Sunbird's developer switches and what this build runs.
+pub fn general_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+   let enabled = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
+   vec![
+      debug_section(),
+      section("About", vec![
+         value_row("Version", phoenix_runtime::update::VERSION),
+         value_row("Runtime", "rquickjs"),
+         value_row("Gateway hooks", "registry pointer swap"),
+         // iOS hooks nothing inline: it swaps the bridge's vtable slots.
+         value_row(
+            "Hook library",
+            if cfg!(target_os = "ios") {
+               "vtable slot swap"
+            } else {
+               "ShadowHook"
+            },
+         ),
+         value_row("Enabled", &format!("{enabled} of {}", plugins.len())),
+      ]),
+   ]
+}
+
+/// The Plugins page, listing every plugin with its switch.
+pub fn plugins_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+   vec![section("Plugins", plugin_rows(plugins))]
+}
+
+fn plugin_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+   if plugins.is_empty() {
+      return vec![button_row("No plugins found", ICON_PLUGIN, None, false)];
+   }
+   plugins
+      .iter()
+      .enumerate()
+      .map(|(index, plugin)| {
+         if !plugin.state.supported() {
+            return button_row(
+               &format!("{} (Unsupported)", plugin.name),
+               ICON_PLUGIN,
+               Some(Press::OpenPlugin(index)),
+               true,
+            );
+         }
+         let subtitle = plugin
+            .state
+            .error()
+            .map(|error| format!("Failed: {error}"))
+            .or_else(|| plugin.header.description.clone());
+         switch_row(
+            Some(ICON_PLUGIN),
+            &plugin.name,
+            subtitle.as_deref(),
+            plugin.state.is_on(),
+            Press::OpenPlugin(index),
+            Press::Toggle(index),
+         )
+      })
       .collect()
+}
+
+/// The Updater page: Sunbird's and Discord's updates, and the channel switch.
+pub fn updater_sections() -> Vec<Tree> {
+   let mut sections = updates_section().into_iter().collect::<Vec<_>>();
+   sections.push(section("", vec![button_row(
+      "Check for updates",
+      ICON_RELOAD,
+      Some(Press::CheckUpdates),
+      true,
+   )]));
+   sections.extend(channel_section());
+   sections
 }
 
 /// One card for what can update: Sunbird and its plugins, and on Android

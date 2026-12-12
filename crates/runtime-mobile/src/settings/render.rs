@@ -30,8 +30,11 @@ use crate::settings::{
       log_lines,
    },
    pages::{
+      general_sections,
       install_sections,
       main_sections,
+      plugins_sections,
+      updater_sections,
    },
    plugin::plugin_sections,
    themes,
@@ -273,6 +276,9 @@ impl Settings {
             self.open_page(PageKind::Themes)
          },
          Job::Press(Press::OpenMain) => self.open_page(PageKind::Main),
+         Job::Press(Press::OpenGeneral) => self.open_page(PageKind::General),
+         Job::Press(Press::OpenPlugins) => self.open_page(PageKind::Plugins),
+         Job::Press(Press::OpenUpdater) => self.open_page(PageKind::Updater),
          Job::Press(Press::OpenConsole) => {
             let mut ops = self.open_page(PageKind::Console);
             ops.extend(self.log_ops());
@@ -319,10 +325,13 @@ impl Settings {
    fn render(&self, kind: PageKind) -> (String, Vec<Tree>) {
       match kind {
          PageKind::Main => (TITLE.to_owned(), main_sections(&self.plugins)),
+         PageKind::General => ("General".to_owned(), general_sections(&self.plugins)),
+         PageKind::Plugins => ("Plugins".to_owned(), plugins_sections(&self.plugins)),
+         PageKind::Updater => ("Updater".to_owned(), updater_sections()),
          PageKind::Console => ("Console".to_owned(), console_sections()),
          PageKind::Install => {
             (
-               "Install plugin".to_owned(),
+               "Plugin Catalog".to_owned(),
                install_sections(
                   self.install_status.as_ref(),
                   &self.plugins,
