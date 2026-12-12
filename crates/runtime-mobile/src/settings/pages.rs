@@ -17,7 +17,6 @@ use crate::settings::{
    ICON_FILE,
    ICON_PLUGIN,
    ICON_RELOAD,
-   ICON_SETTINGS,
    ICON_THEMES,
    Press,
    cards::{
@@ -52,36 +51,8 @@ use crate::settings::{
    },
 };
 
+/// The Sunbird page: developer switches and what this build runs.
 pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
-   let rows = vec![
-      button_row("General", ICON_SETTINGS, Some(Press::OpenGeneral), true),
-      button_row("Plugins", ICON_PLUGIN, Some(Press::OpenPlugins), true),
-      button_row("Themes", ICON_THEMES, Some(Press::OpenThemes), true),
-      button_row(
-         "Plugin Catalog",
-         ICON_FILE,
-         Some(Press::OpenInstall),
-         true,
-      ),
-      button_row("Updater", ICON_RELOAD, Some(Press::OpenUpdater), true),
-      button_row("Console", ICON_CONSOLE, Some(Press::OpenConsole), true),
-   ];
-   vec![hero(plugins), section("", rows)]
-}
-
-/// The card above the rows: which Sunbird this is and how many plugins run.
-fn hero(plugins: &[PluginInfo]) -> Tree {
-   let enabled = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
-   card(vec![heading(
-      badge(BLURPLE, 44.0, ICON_SETTINGS),
-      "Sunbird",
-      &format!("{} of {} plugins on", enabled, plugins.len()),
-      None,
-   )])
-}
-
-/// The General page: Sunbird's developer switches and what this build runs.
-pub fn general_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
    let enabled = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
    vec![
       debug_section(),

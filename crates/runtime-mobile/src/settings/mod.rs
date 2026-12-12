@@ -90,7 +90,6 @@ const ICON_SETTINGS: &str = "res://ic_mana_settings_circle";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Press {
    OpenMain,
-   OpenGeneral,
    OpenPlugins,
    OpenUpdater,
    OpenConsole,
@@ -142,7 +141,6 @@ enum Press {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PageKind {
    Main,
-   General,
    Plugins,
    Updater,
    Console,
@@ -373,7 +371,7 @@ pub fn start() {
 #[cfg(target_os = "android")]
 fn open_discord_update() {
    if let Some(worker) = WORKER.get() {
-      let _ = worker.send(Job::Press(Press::OpenMain));
+      let _ = worker.send(Job::Press(Press::OpenUpdater));
       let _ = worker.send(Job::Press(Press::OpenDiscordUpdate));
    }
 }
