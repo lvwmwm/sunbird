@@ -12,12 +12,16 @@ use phoenix_ui_mobile::{
 use phoenix_wire::Value;
 
 use crate::settings::{
+   CatalogFilter,
    Field,
    ICON_CONSOLE,
    ICON_FILE,
+   ICON_FILTER,
    ICON_PLUGIN,
    ICON_RELOAD,
+   ICON_SEARCH,
    ICON_THEMES,
+   PluginFilter,
    Press,
    cards::{
       BLURPLE,
@@ -74,12 +78,49 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
    ]
 }
 
-/// The Plugins page, listing every plugin with its switch.
-pub fn plugins_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
-   vec![section("Plugins", plugin_rows(plugins))]
+/// The Plugins page: search, the All/Enabled/Disabled filter, then every
+/// plugin with its switch.
+pub fn plugins_sections(plugins: &[PluginInfo], query: &str, filter: PluginFilter) -> Vec<Tree> {
+   vec![
+      search_and_filter(
+         Field::PluginSearch,
+         query,
+         "Search plugins",
+         filter.label(),
+         Press::CyclePluginFilter,
+      ),
+      section("Plugins", plugin_rows(plugins, query, filter)),
+   ]
 }
 
-fn plugin_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+/// A search box over the row that cycles a page's filter.
+fn search_and_filter(
+   field: Field,
+   query: &str,
+   placeholder: &str,
+   filter: &str,
+   press: Press,
+) -> Tree {
+   section("", vec![
+      text_field(field, Some(ICON_SEARCH), placeholder, query, InputKind::Text),
+      button_row(
+         &format!("Filter: {filter}"),
+         ICON_FILTER,
+         Some(press),
+         false,
+      ),
+   ])
+}
+
+/// Whether `query` appears in `name` or `description`, ignoring case.
+fn matches(query: &str, name: &str, description: Option<&str>) -> bool {
+   let query = query.trim().to_lowercase();
+   query.is_empty()
+      || name.to_lowercase().contains(&query)
+      || description.unwrap_or("").to_lowercase().contains(&query)
+}
+
+fn plugin_rows(plugins: &[PluginInfo], query: &str, filter: PluginFilter) -> Vec<Tree> {
    if plugins.is_empty() {
       return vec![button_row("No plugins found", ICON_PLUGIN, None, false)];
    }
@@ -87,29 +128,56 @@ fn plugin_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
       .iter()
       .enumerate()
       .map(|(index, plugin)| {
-         if !plugin.state.supported() {
-            return button_row(
+         // Every plugin keeps its row, hidden when filtered out, so typing in
+         // the search box patches props instead of rebuilding the page and
+         // losing the box's focus.
+         let shown = filter.keeps(plugin)
+            && matches(query, &plugin.name, plugin.header.description.as_deref());
+         let mut row = if !plugin.state.supported() {
+            button_row(
                &format!("{} (Unsupported)", plugin.name),
                ICON_PLUGIN,
                Some(Press::OpenPlugin(index)),
                true,
-            );
-         }
-         let subtitle = plugin
-            .state
-            .error()
-            .map(|error| format!("Failed: {error}"))
-            .or_else(|| plugin.header.description.clone());
-         switch_row(
-            Some(ICON_PLUGIN),
-            &plugin.name,
-            subtitle.as_deref(),
-            plugin.state.is_on(),
-            Press::OpenPlugin(index),
-            Press::Toggle(index),
-         )
+            )
+         } else {
+            let subtitle = plugin
+               .state
+               .error()
+               .map(|error| format!("Failed: {error}"))
+               .unwrap_or_else(|| status_line(plugin));
+            switch_row(
+               Some(ICON_PLUGIN),
+               &plugin.name,
+               Some(subtitle.as_str()),
+               plugin.state.is_on(),
+               Press::OpenPlugin(index),
+               Press::Toggle(index),
+            )
+         };
+         row.set(prop!("hidden"), Some(Value::Bool(!shown)));
+         row
       })
       .collect()
+}
+
+/// A plugin row's line: whether it runs, then its version and author.
+fn status_line(plugin: &PluginInfo) -> String {
+   let state = if plugin.state.is_on() { "On" } else { "Off" };
+   let version = plugin
+      .header
+      .version
+      .as_ref()
+      .map(|version| format!("v{version}"));
+   let author = plugin
+      .header
+      .author
+      .as_ref()
+      .map(|author| format!("by {author}"));
+   let mut parts = vec![state.to_owned()];
+   parts.extend(version);
+   parts.extend(author);
+   parts.join(" \u{00B7} ")
 }
 
 /// The Updater page: Sunbird's and Discord's updates, and the channel switch.
@@ -323,7 +391,12 @@ fn discord_item() -> Option<Tree> {
 
 /// The site's plugins, each with an Install button, or Uninstall once
 /// downloaded. One bundled in the APK cannot go.
-fn listed_rows(plugins: &[PluginInfo], installing: &[String]) -> Vec<Tree> {
+fn listed_rows(
+   plugins: &[PluginInfo],
+   installing: &[String],
+   query: &str,
+   filter: CatalogFilter,
+) -> Vec<Tree> {
    let listed = match phoenix_runtime::update::catalog() {
       Catalog::Unfetched | Catalog::Loading => {
          return vec![button_row(
@@ -348,27 +421,34 @@ fn listed_rows(plugins: &[PluginInfo], installing: &[String]) -> Vec<Tree> {
       .enumerate()
       .map(|(index, plugin)| {
          let present = plugins.iter().find(|other| other.name == plugin.name);
-         if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
-            return value_row(&plugin.name, "Unsupported");
-         }
-         let subtitle = plugin.warning.as_ref().map_or_else(
-            || plugin.description.clone(),
-            |warning| format!("{} \u{26A0} {warning}", plugin.description),
-         );
-         let trailing = match present {
-            None if installing.contains(&plugin.name) => {
-               label("Installing...", 14.0, 600, Color::Muted.argb())
-            },
-            None => pill("Install", Press::Listed(index)),
-            Some(other) if other.installed => {
-               let mut button = pill("Uninstall", Press::Listed(index));
-               button.set(prop!("background"), Some(Value::I64(RED)));
-               button.set(prop!("activeBackground"), Some(Value::I64(RED & 0xCCFF_FFFF)));
-               button
-            },
-            Some(_) => label("Installed", 14.0, 600, Color::Muted.argb()),
+         let supported = plugin.platform.supported()
+            && !present.is_some_and(|other| !other.state.supported());
+         let shown = filter.keeps(supported)
+            && matches(query, &plugin.name, Some(plugin.description.as_str()));
+         let mut row = if !supported {
+            value_row(&plugin.name, "Unsupported")
+         } else {
+            let subtitle = plugin.warning.as_ref().map_or_else(
+               || plugin.description.clone(),
+               |warning| format!("{} \u{26A0} {warning}", plugin.description),
+            );
+            let trailing = match present {
+               None if installing.contains(&plugin.name) => {
+                  label("Installing...", 14.0, 600, Color::Muted.argb())
+               },
+               None => pill("Install", Press::Listed(index)),
+               Some(other) if other.installed => {
+                  let mut button = pill("Uninstall", Press::Listed(index));
+                  button.set(prop!("background"), Some(Value::I64(RED)));
+                  button.set(prop!("activeBackground"), Some(Value::I64(RED & 0xCCFF_FFFF)));
+                  button
+               },
+               Some(_) => label("Installed", 14.0, 600, Color::Muted.argb()),
+            };
+            listed_row(&plugin.name, &subtitle, trailing)
          };
-         listed_row(&plugin.name, &subtitle, trailing)
+         row.set(prop!("hidden"), Some(Value::Bool(!shown)));
+         row
       })
       .collect()
 }
@@ -395,6 +475,7 @@ fn listed_row(title: &str, subtitle: &str, trailing: Tree) -> Tree {
 
 fn debug_section() -> Tree {
    let debug_rows = vec![
+      button_row("Console", ICON_CONSOLE, Some(Press::OpenConsole), true),
       switch_row(
          None,
          "Staff unlock",
@@ -426,9 +507,21 @@ pub fn install_sections(
    status: Option<&(String, i64)>,
    plugins: &[PluginInfo],
    installing: &[String],
+   query: &str,
+   filter: CatalogFilter,
 ) -> Vec<Tree> {
    let mut sections = vec![
-      section("From Sunbird", listed_rows(plugins, installing)),
+      search_and_filter(
+         Field::CatalogSearch,
+         query,
+         "Search plugins",
+         filter.label(),
+         Press::CycleCatalogFilter,
+      ),
+      section(
+         "From Sunbird",
+         listed_rows(plugins, installing, query, filter),
+      ),
       section("From a URL", vec![text_field(
          Field::Install,
          Some(ICON_PLUGIN),

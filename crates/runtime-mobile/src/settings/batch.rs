@@ -35,7 +35,6 @@ use crate::{
    bridge::Action,
    settings::{
       Entry,
-      ICON_CONSOLE,
       ICON_FILE,
       ICON_PLUGIN,
       ICON_RELOAD,
@@ -238,7 +237,7 @@ impl Settings {
       // One row per page, grouped under a header like desktop's sidebar
       // category, so each opens its page directly.
       let rows = vec![
-         button_row("Sunbird", ICON_SETTINGS, Some(Press::OpenMain), true),
+         button_row("General", ICON_SETTINGS, Some(Press::OpenMain), true),
          button_row("Plugins", ICON_PLUGIN, Some(Press::OpenPlugins), true),
          button_row("Themes", ICON_THEMES, Some(Press::OpenThemes), true),
          button_row(
@@ -248,9 +247,8 @@ impl Settings {
             true,
          ),
          button_row("Updater", ICON_RELOAD, Some(Press::OpenUpdater), true),
-         button_row("Console", ICON_CONSOLE, Some(Press::OpenConsole), true),
       ];
-      let mut section = section("Sunbird Settings", rows);
+      let mut section = section("Sunbird", rows);
       let mut ops = Vec::new();
       let root = self.build(&mut section, None, &mut ops);
       (

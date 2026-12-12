@@ -75,16 +75,99 @@ const FIRST_ID: i32 = 0x5000_0000;
 /// The host drops motion slots at or above 65536, and Rust counts its own up
 /// from 0, so phoenix takes them downward from the top.
 const SLOT_END: i32 = 1 << 16;
+
+/// iOS and Android name their Phoenix icons differently, so each is picked
+/// per platform. The names were checked against the iOS IPA's asset manifest
+/// where one exists.
+const fn icon(ios: &'static str, android: &'static str) -> &'static str {
+   if cfg!(target_os = "ios") {
+      ios
+   } else {
+      android
+   }
+}
+
 /// The Settings row and the page it opens.
 const TITLE: &str = "Sunbird";
-const ICON_PLUGIN: &str = "res://ic_mana_puzzle_piece_plus";
+const ICON_PLUGIN: &str = icon("res://ic_mana_puzzle_piece", "res://ic_mana_puzzle_piece_plus");
 pub const ICON_CHECK: &str = "res://ic_mana_checkmark_large";
-const ICON_RELOAD: &str = "res://ic_mana_puzzle_piece_retry";
-const ICON_UNINSTALL: &str = "res://ic_mana_puzzle_piece_minus";
-const ICON_CONSOLE: &str = "res://ic_mana_angle_brackets";
-const ICON_FILE: &str = "res://ic_mana_image_file_up";
-const ICON_THEMES: &str = "res://ic_mana_paintbrush_thick";
-const ICON_SETTINGS: &str = "res://ic_mana_settings_circle";
+const ICON_RELOAD: &str = icon("res://ic_mana_retry", "res://ic_mana_puzzle_piece_retry");
+const ICON_UNINSTALL: &str = icon("res://ic_mana_trash", "res://ic_mana_puzzle_piece_minus");
+const ICON_CONSOLE: &str = icon("res://ic_mana_bug", "res://ic_mana_angle_brackets");
+const ICON_FILE: &str = icon("res://ic_mana_file_up", "res://ic_mana_image_file_up");
+const ICON_THEMES: &str = icon("res://ic_mana_paint_palette", "res://ic_mana_paintbrush_thick");
+const ICON_SETTINGS: &str = icon("res://ic_mana_settings", "res://ic_mana_settings_circle");
+const ICON_SEARCH: &str = "res://ic_mana_magnifying_glass";
+const ICON_FILTER: &str = "res://ic_mana_filters_horizontal";
+
+/// Which plugins the Plugins page lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PluginFilter {
+   All,
+   Enabled,
+   Disabled,
+}
+
+impl PluginFilter {
+   const fn next(self) -> Self {
+      match self {
+         Self::All => Self::Enabled,
+         Self::Enabled => Self::Disabled,
+         Self::Disabled => Self::All,
+      }
+   }
+
+   const fn label(self) -> &'static str {
+      match self {
+         Self::All => "All",
+         Self::Enabled => "Enabled",
+         Self::Disabled => "Disabled",
+      }
+   }
+
+   fn keeps(self, plugin: &PluginInfo) -> bool {
+      match self {
+         Self::All => true,
+         Self::Enabled => plugin.state.is_on(),
+         Self::Disabled => !plugin.state.is_on(),
+      }
+   }
+}
+
+/// Which catalog entries the Plugin Catalog page lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogFilter {
+   All,
+   Supported,
+   Unsupported,
+}
+
+impl CatalogFilter {
+   const fn next(self) -> Self {
+      match self {
+         Self::All => Self::Supported,
+         Self::Supported => Self::Unsupported,
+         Self::Unsupported => Self::All,
+      }
+   }
+
+   const fn label(self) -> &'static str {
+      match self {
+         Self::All => "All",
+         Self::Supported => "Supported",
+         Self::Unsupported => "Unsupported",
+      }
+   }
+
+   const fn keeps(self, supported: bool) -> bool {
+      match self {
+         Self::All => true,
+         Self::Supported => supported,
+         Self::Unsupported => !supported,
+      }
+   }
+}
+
 /// Plugins are named by their index in [`phoenix_runtime::plugins`] as of the
 /// last render, which every install follows with a fresh one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +218,10 @@ enum Press {
    ToggleRemoteShell,
    /// Switches between the stable and prerelease update channels.
    ToggleChannel,
+   /// Cycles the Plugins page's All/Enabled/Disabled filter.
+   CyclePluginFilter,
+   /// Cycles the Plugin Catalog page's All/Supported/Unsupported filter.
+   CycleCatalogFilter,
    Back,
 }
 
@@ -175,6 +262,9 @@ enum Field {
    Eval,
    Install,
    ThemeUrl,
+   /// The Plugins and Plugin Catalog pages' search boxes.
+   PluginSearch,
+   CatalogSearch,
    /// A number or color `@param`, indexed like [`Press::ThemeParam`].
    ThemeParam(usize, usize),
    /// A text or number setting, indexed like [`Press::Setting`].
@@ -260,6 +350,10 @@ struct Settings {
    theme_status:   Option<(String, i64)>,
    /// Site plugins downloading now, whose rows offer no button meanwhile.
    installing:     Vec<String>,
+   /// Which plugins the Plugins page lists.
+   plugin_filter:  PluginFilter,
+   /// Which catalog entries the Plugin Catalog page lists.
+   catalog_filter: CatalogFilter,
 }
 
 static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
@@ -281,6 +375,8 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
       install_status: None,
       theme_status:   None,
       installing:     Vec::new(),
+      plugin_filter:  PluginFilter::All,
+      catalog_filter: CatalogFilter::All,
    })
 });
 
@@ -336,7 +432,12 @@ pub fn start() {
                   .collect::<Vec<_>>();
                state.drafts.retain(|field, _| {
                   match *field {
-                     Field::Eval | Field::Install | Field::ThemeUrl | Field::ThemeParam(..) => true,
+                     Field::Eval
+                     | Field::Install
+                     | Field::ThemeUrl
+                     | Field::PluginSearch
+                     | Field::CatalogSearch
+                     | Field::ThemeParam(..) => true,
                      Field::Setting(index, _) | Field::Code(index) => {
                         old.get(index)
                            .is_some_and(|name| names.get(index).is_some_and(|new| new == name))

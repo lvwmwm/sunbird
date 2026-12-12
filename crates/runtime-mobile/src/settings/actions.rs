@@ -72,6 +72,11 @@ pub fn act(job: &Job) {
 }
 
 fn submit(field: Field) {
+   // Search boxes keep their text: "go" just dismisses the keyboard, and the
+   // next keystroke still filters.
+   if matches!(field, Field::PluginSearch | Field::CatalogSearch) {
+      return;
+   }
    let Some(draft) = settings().drafts.remove(&field) else {
       return;
    };
@@ -111,7 +116,12 @@ fn submit(field: Field) {
          };
          phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
       },
-      Field::Eval | Field::Install | Field::ThemeUrl | Field::Code(_) => {},
+      Field::Eval
+      | Field::Install
+      | Field::ThemeUrl
+      | Field::PluginSearch
+      | Field::CatalogSearch
+      | Field::Code(_) => {},
    }
 }
 
@@ -203,6 +213,16 @@ fn press(pressed: Press) {
          phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
       },
       Press::ToggleChannel => toggle_channel(),
+      Press::CyclePluginFilter => {
+         let mut state = settings();
+         let next = state.plugin_filter.next();
+         state.plugin_filter = next;
+      },
+      Press::CycleCatalogFilter => {
+         let mut state = settings();
+         let next = state.catalog_filter.next();
+         state.catalog_filter = next;
+      },
       Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
       Press::StartDiscordUpdate => {
          #[cfg(target_os = "android")]
