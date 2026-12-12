@@ -61,10 +61,7 @@ use serde::Deserialize;
 mod outgoing;
 
 use crate::{
-   client_commands::{
-      self,
-      Front,
-   },
+   clients,
    modal::{
       self,
       ChoiceOption,
@@ -1678,38 +1675,34 @@ fn front_session(
 ) -> Result<(String, Vec<(String, String)>), DiscordError> {
    // Discord's own record of the account switched to last, the one plugins
    // are told is in front, so a request never goes out as another account
-   // than the last switch named. Asking the client is left for when it names
-   // none.
+   // than the last switch named.
    let front = phoenix_runtime::state()
-      .and_then(|state| phoenix_runtime::store::main_account(&state.files_dir()))
-      .map_or_else(client_commands::front, Front::User);
-   let front = match front {
-      Front::User(_) if !client_commands::clients_kept() => {
-         Front::Unknown("neither Client::new nor the chat bar's client is hooked")
-      },
-      front => front,
-   };
+      .and_then(|state| phoenix_runtime::store::main_account(&state.files_dir()));
    // What the account's own clients sign in with, compared with each session
    // Discord's requests carried and dropped when this returns.
-   let held = match &front {
-      Front::User(user) => client_commands::credentials_of(user),
-      Front::NotReady | Front::Unknown(_) => Vec::new(),
-   };
+   let held = front
+      .as_deref()
+      .filter(|_| clients::kept())
+      .map(clients::credentials_of);
    let holds = |credential: &str| {
       held
          .iter()
+         .flatten()
          .any(|own| own.as_slice() == credential.as_bytes())
    };
-   let account = match &front {
-      Front::User(_) => Account::Holding(&holds),
-      Front::NotReady => return Err(DiscordError::NoSession),
-      Front::Unknown(why) => {
-         static TOLD: Once = Once::new();
-         TOLD.call_once(|| {
-            log::warn!("discord desktop: {why}, so plugin requests use the latest session");
-         });
-         Account::Latest
-      },
+   let account = if held.is_some() {
+      Account::Holding(&holds)
+   } else {
+      static TOLD: Once = Once::new();
+      TOLD.call_once(|| {
+         let why = if front.is_some() {
+            "Client::new is not hooked"
+         } else {
+            "Discord names no account in front"
+         };
+         log::warn!("discord desktop: {why}, so plugin requests use the latest session");
+      });
+      Account::Latest
    };
    session_request(account, path, headers)
 }

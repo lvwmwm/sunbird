@@ -87,7 +87,8 @@ type BuildMenuFn = unsafe extern "C" fn(
 /// The menu builders that take one id: `fn(sret, id, ..) -> Vec<MenuItem>`'s
 /// own conversion. Eight arguments covers every one of them (the person menu
 /// reads seven), and a detour that forwards fewer than its target reads hands
-/// Discord stack garbage.
+/// Discord stack garbage. On arm64 the sret thunks forward `x0` to `x6`, and
+/// the person menu reads `x0` to `x5` on 100825.
 type BuildTargetFn = unsafe extern "C" fn(
    sret: *mut c_void,
    id: u64,
@@ -861,15 +862,19 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
    };
    for (slot, &step) in unique.iter().enumerate() {
       if let Some(items) = items_of(step) {
+         let (Ok(new), Ok(text)) = (crate::sret_wrap(items.new), crate::sret_wrap(items.text))
+         else {
+            continue;
+         };
          if !hook_select(image, &items) {
             continue;
          }
-         let _ = ROWS_ITEMS[slot].set(items);
+         let _ = ROWS_ITEMS[slot].set(ItemMenu { new, text, ..items });
       }
       // SAFETY: runs from `prepare` before Discord threads execute; the detour
       // matches the step's sret ABI and forwards every argument.
       if let Some(rows) = unsafe {
-         crate::hook::<MenuRowsFn>(
+         crate::hook_sret::<MenuRowsFn>(
             image,
             step,
             row_detours[slot],
@@ -896,7 +901,7 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       // first argument after the return slot, which `menu::target_menus`
       // checked, and the detour forwards all eight.
       if let Some(build_fn) = unsafe {
-         crate::hook::<BuildTargetFn>(
+         crate::hook_sret::<BuildTargetFn>(
             image,
             menu.build,
             builder_detours[kind_idx],
@@ -919,7 +924,7 @@ fn hook_select(image: &Image<'static>, items: &ItemMenu) -> bool {
    // SAFETY: runs from `prepare` before Discord threads execute; the detour
    // forwards every argument the handler reads.
    let Some(select) = (unsafe {
-      crate::hook::<ItemSelectFn>(
+      crate::hook_sret::<ItemSelectFn>(
          image,
          items.select,
          select_detour as *const () as usize,
@@ -1694,6 +1699,7 @@ mod arm64 {
       let _ = MENU_SYMS.set(syms);
       let _ = IDS.set((menu.message_id_offset, menu.channel_id_offset, menu.message));
       log::info!("desktop context menu: hooked MessageContextMenu {menu:x?}");
+      super::install_target_menus(image, ix);
    }
 
    unsafe extern "C" fn detour(

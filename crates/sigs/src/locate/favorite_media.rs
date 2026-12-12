@@ -29,6 +29,10 @@ use crate::{
    },
    locate::{
       self,
+      debug_layout::{
+         self,
+         Field,
+      },
       header,
       serde_layout,
    },
@@ -56,53 +60,162 @@ pub struct FavoriteMedia {
    pub kind:                usize,
    pub image_kind:          u8,
    pub gif:                 GifLayout,
-   pub video:               VideoStar,
+   /// `None` where the video render takes a shape the locator does not know
+   /// (from build 101321 it reaches the accessory through a trait object),
+   /// leaving the inline player without a star.
+   pub video:               Option<VideoStar>,
    /// `None` where the poster's video builder takes a shape the locator does
    /// not know, leaving the other stars on.
    pub poster:              Option<PosterStar>,
 }
 
 /// `GifFavorite { url: String, src: String, width: u32, height: u32, video:
-/// bool }`'s field offsets and size.
+/// bool }`'s field offsets and size. From build 101321 it also carries the
+/// picker's `gif_src: String`.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GifLayout {
-   pub url:    usize,
-   pub src:    usize,
-   pub width:  usize,
-   pub height: usize,
-   pub video:  usize,
-   pub size:   usize,
+   pub url:     usize,
+   pub src:     usize,
+   pub gif_src: Option<usize>,
+   pub width:   usize,
+   pub height:  usize,
+   pub video:   usize,
+   pub size:    usize,
 }
 
 /// Room the runtime reserves for a `GifFavorite` it builds.
 pub const GIF_CAP: usize = 0x80;
 
-impl GifLayout {
-   fn new([url, src, width, height, video]: [usize; 5]) -> Found<Self> {
-      let mut fields = [(url, 24), (src, 24), (width, 4), (height, 4), (video, 1)];
-      let size = fields
-         .iter()
-         .map(|&(at, len)| at + len)
-         .max()
-         .unwrap_or_default()
-         .next_multiple_of(8);
-      validate_ranges(size, &mut fields)?;
-      if size > GIF_CAP {
-         return Err(format!("GifFavorite is {size:#x} bytes"));
+/// `GifFavorite`'s layout from its `Debug` impl, its Strings checked against
+/// the String `Debug` shape.
+pub fn gif_favorite(ix: &Index<'_>) -> Found<GifLayout> {
+   let names: [&[u8]; 5] = [b"url", b"src", b"width", b"height", b"video"];
+   let [url, src, width, height, video] =
+      <[Field; 5]>::try_from(debug_layout::fields(ix, b"GifFavorite", &names)?)
+         .map_err(|_| "GifFavorite Debug fields miscounted".to_owned())?;
+   let gif_src = debug_layout::fields(ix, b"GifFavorite", &[b"gif_src"])
+      .ok()
+      .and_then(|found| found.first().copied());
+   for string in [Some(url), Some(src), gif_src].into_iter().flatten() {
+      if !debugs_string(ix, string) {
+         return Err("GifFavorite's Strings are not the String layout".to_owned());
       }
-      Ok(Self {
-         url,
-         src,
-         width,
-         height,
-         video,
-         size,
-      })
    }
+   let mut fields = vec![
+      (url.offset, 24),
+      (src.offset, 24),
+      (width.offset, 4),
+      (height.offset, 4),
+      (video.offset, 1),
+   ];
+   fields.extend(gif_src.map(|field| (field.offset, 24)));
+   let size = gif_size(&mut fields)?;
+   Ok(GifLayout {
+      url: url.offset,
+      src: src.offset,
+      gif_src: gif_src.map(|field| field.offset),
+      width: width.offset,
+      height: height.offset,
+      video: video.offset,
+      size,
+   })
 }
 
-pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
-   let abi = Abi::of(ix.isa)?;
+/// The size of a `GifFavorite` with `fields`, as `(offset, len)`, rounded to
+/// its 8-byte alignment.
+fn gif_size(fields: &mut [(usize, usize)]) -> Found<usize> {
+   let size = fields
+      .iter()
+      .map(|&(at, len)| at + len)
+      .max()
+      .unwrap_or_default()
+      .next_multiple_of(8);
+   validate_ranges(size, fields)?;
+   if size > GIF_CAP {
+      return Err(format!("GifFavorite is {size:#x} bytes"));
+   }
+   Ok(size)
+}
+
+/// Whether `field`'s `Debug` vtable formats a `String { cap, ptr, len }`: it
+/// passes the words at 8 and 16 of one pointer on to `str`'s.
+fn debugs_string(ix: &Index<'_>, field: Field) -> bool {
+   let steps = field.fmt_head(ix);
+   steps.iter().any(|ptr| {
+      matches!(ptr.op, Op::Load { base, offset: 8, size: 8, .. }
+      if steps.iter().any(|len| {
+         matches!(len.op, Op::Load { base: other, offset: 16, size: 8, .. } if other == base)
+      }))
+   })
+}
+
+/// Whether `field`'s `Debug` vtable formats an `Option` whose `None` is a
+/// first word of `u64::MAX`, the niche the runtime tests and fills.
+fn debugs_max_niche(ix: &Index<'_>, field: Field) -> bool {
+   field.fmt_head(ix).iter().any(|step| {
+      matches!(step.op, Op::CmpMem {
+         offset: 0,
+         size: 8,
+         value: u64::MAX,
+         ..
+      })
+   })
+}
+
+/// `MediaItem`'s field offsets, `MediaKind::Image` and `GifFavorite`'s layout.
+struct MediaLayout {
+   url:        usize,
+   favorite:   usize,
+   kind:       usize,
+   animation:  usize,
+   width:      usize,
+   height:     usize,
+   image_kind: u8,
+   gif:        GifLayout,
+}
+
+/// The layout from the `Debug` impls, else from the serde impls that builds
+/// before 101321 keep and whose `Debug` impls do not decode.
+fn media_layout(ix: &Index<'_>) -> Found<MediaLayout> {
+   debug_media_layout(ix).or_else(|debug| {
+      serde_media_layout(ix).map_err(|serde| format!("{debug}, and from serde: {serde}"))
+   })
+}
+
+fn debug_media_layout(ix: &Index<'_>) -> Found<MediaLayout> {
+   let names: [&[u8]; 6] = [
+      b"url",
+      b"gif_favorite",
+      b"kind",
+      b"animation",
+      b"width",
+      b"height",
+   ];
+   let [url, favorite, kind, animation, width, height] =
+      <[Field; 6]>::try_from(debug_layout::fields(ix, b"MediaItem", &names)?)
+         .map_err(|_| "MediaItem Debug fields miscounted".to_owned())?;
+   let gif = gif_favorite(ix)?;
+   if !debugs_string(ix, url) {
+      return Err("MediaItem's url is not the String layout".to_owned());
+   }
+   if favorite.size(ix) != Some(gif.size) || !debugs_max_niche(ix, favorite) {
+      return Err(
+         "MediaItem's gif_favorite is not an Option<GifFavorite> with a u64::MAX niche".to_owned(),
+      );
+   }
+   Ok(MediaLayout {
+      url: url.offset,
+      favorite: favorite.offset,
+      kind: kind.offset,
+      animation: animation.offset,
+      width: width.offset,
+      height: height.offset,
+      image_kind: debug_layout::variant(ix, kind, b"Image")?,
+      gif,
+   })
+}
+
+fn serde_media_layout(ix: &Index<'_>) -> Found<MediaLayout> {
    let fields = serde_layout::serializer(ix, b"MediaItem", &[
       b"url",
       b"kind",
@@ -111,20 +224,15 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
    ])?
    .steps();
    let field = |name: &[u8]| serde_layout::offset(ix, &fields, name);
-   let (url, favorite, kind, animation) = (
-      field(b"url")?,
-      field(b"gif_favorite")?,
-      field(b"kind")?,
-      field(b"animation")?,
-   );
-   let (width, height) = (field(b"width")?, field(b"height")?);
+   let favorite = field(b"gif_favorite")?;
    let names: [&[u8]; 5] = [b"url", b"src", b"width", b"height", b"video"];
    let gif_fields = serde_layout::serializer(ix, b"GifFavorite", &names)?.steps();
    let mut offsets = [0; 5];
    for (offset, name) in offsets.iter_mut().zip(names) {
       *offset = serde_layout::offset(ix, &gif_fields, name)?;
    }
-   let gif = GifLayout::new(offsets)?;
+   let [url, src, width, height, video] = offsets;
+   let size = gif_size(&mut [(url, 24), (src, 24), (width, 4), (height, 4), (video, 1)])?;
    let string = serde_layout::field_serializer(ix, &gif_fields, b"url")?;
    if serde_layout::field_serializer(ix, &fields, b"url")? != string
       || serde_layout::field_serializer(ix, &gif_fields, b"src")? != string
@@ -140,18 +248,67 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
    }) {
       return Err("MediaItem optional String niche changed".to_owned());
    }
+   Ok(MediaLayout {
+      url: field(b"url")?,
+      favorite,
+      kind: field(b"kind")?,
+      animation: field(b"animation")?,
+      width: field(b"width")?,
+      height: field(b"height")?,
+      image_kind: media_kind(ix, b"image")?,
+      gif: GifLayout {
+         url,
+         src,
+         gif_src: None,
+         width,
+         height,
+         video,
+         size,
+      },
+   })
+}
+
+/// `MediaKind`'s discriminant for `name`, from its one serializer that also
+/// names `embed_thumbnail`.
+fn media_kind(ix: &Index<'_>, name: &[u8]) -> Found<u8> {
+   let kinds = serde_layout::serializers(ix, b"MediaKind", &[])?
+      .into_iter()
+      .filter(|func| {
+         func.steps().iter().any(|s| {
+            matches!(s.op, Op::Addr { target, .. }
+               if ix.image.read(target, 15) == Some(b"embed_thumbnail"))
+         })
+      })
+      .collect::<Vec<_>>();
+   let value = serde_layout::variant(ix, crate::one("MediaKind serializer", &kinds)?, name)?;
+   u8::try_from(value).map_err(|_| format!("MediaKind discriminant {value} is not a byte"))
+}
+
+pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
+   let abi = Abi::of(ix.isa)?;
+   let MediaLayout {
+      url,
+      favorite,
+      kind,
+      animation,
+      width,
+      height,
+      image_kind,
+      gif,
+   } = media_layout(ix)?;
 
    let (build, attachment, test) = media_builder(ix, &gif)?;
    let string_from_slice = string_constructor(ix, attachment)?;
    let animated_call = animated_check(build, test)?;
    let embed_animated_call = embed_animated_check(ix, build, test)?;
    let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
-   let video = video_star(ix, abi, accessory, animated)?;
+   let video = video_star(ix, abi, accessory, animated).ok();
    let render = attachment_renderer(ix, animation)?;
-   let poster = poster_star(ix, abi, render, &video).ok();
+   let poster = video
+      .as_ref()
+      .and_then(|video| poster_star(ix, abi, render, video).ok());
    let clickable = clickable_wrapper(ix, abi, render)?;
    let item_size = item_stride(ix, abi, build)?;
-   let image_kind = media_kind(ix, b"image")?;
    validate_ranges(item_size, &mut [
       (url, 24),
       (favorite, gif.size),
@@ -198,10 +355,10 @@ pub struct VideoStar {
    /// `children(out, root, Option<AnyElement>)`, moving `root` into `out`.
    pub children:     usize,
    pub div_size:     usize,
-   /// Component offsets: the accessory context, whose `no_accessory` tag
-   /// means Discord draws none, the optional `GifFavorite`, the media id, the
+   /// The accessory context, whose `no_accessory` tag means Discord draws
+   /// none. Component offsets: the optional `GifFavorite`, the media id, the
    /// source `String` and the `f32` width then height.
-   pub context:      usize,
+   pub context:      VideoContext,
    pub no_accessory: u32,
    pub favorite:     usize,
    pub id:           usize,
@@ -209,13 +366,24 @@ pub struct VideoStar {
    pub size:         usize,
 }
 
+/// Where the video component keeps the star selector's context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum VideoContext {
+   /// Inline at this component offset.
+   Field(usize),
+   /// At the start of the value of the `Rc<dyn _>` at this component offset,
+   /// whose vtable method checks the tag and calls the selector (101321).
+   Shared(usize),
+}
+
 /// The render's return slot and component, after the hidden return pointer.
 const SRET: usize = 0;
 const COMPONENT: usize = 1;
 
 /// The other caller of the star selector besides the animated media render,
-/// which passes it `(out, &component.context, component.favorite,
-/// component.id, ...)`.
+/// which passes it `(out, context, component.favorite, component.id, ...)`:
+/// the render itself with `&component.context`, or a method of the
+/// component's `Rc<dyn _>` that the render calls.
 fn video_star(ix: &Index<'_>, abi: Abi, accessory: usize, animated: usize) -> Found<VideoStar> {
    let sites = ix
       .call_sites(accessory)
@@ -223,7 +391,11 @@ fn video_star(ix: &Index<'_>, abi: Abi, accessory: usize, animated: usize) -> Fo
       .filter_map(|site| Some((ix.function(site)?.start, site)))
       .filter(|&(start, _)| start != animated)
       .collect();
-   let (render, select) = only(sites, "video accessory callers")?;
+   let (caller, select) = only(sites, "video accessory callers")?;
+   if let Some(tag) = context_tag(ix, caller) {
+      return shared_video_star(ix, abi, caller, tag);
+   }
+   let render = caller;
    let body = Body::at(ix, abi, render).ok_or("video render is unreadable")?;
    let flow = body.flow(ix);
    let call = flow
@@ -231,19 +403,8 @@ fn video_star(ix: &Index<'_>, abi: Abi, accessory: usize, animated: usize) -> Fo
       .iter()
       .find(|c| body.code[c.index].ip() == select as u64)
       .ok_or("video accessory call is not an instruction")?;
-   let field_addr = |n| {
-      match call.int(n) {
-         Some(Val::FieldAddr(COMPONENT, at)) => Some(at),
-         _ => None,
-      }
-   };
-   let context = field_addr(1).ok_or("video accessory has no context")?;
-   let favorite = field_addr(2).ok_or("video accessory has no metadata")?;
-   let Some(Val::Frame(out)) = call.int(0) else {
-      return Err("video accessory has no slot".to_owned());
-   };
-   let Some(Val::Field(COMPONENT, id)) = call.int(3) else {
-      return Err("video accessory id is not a field".to_owned());
+   let Some(Val::FieldAddr(COMPONENT, context)) = call.int(1) else {
+      return Err("video accessory has no context".to_owned());
    };
    let no_accessory = flow
       .compares
@@ -251,14 +412,150 @@ fn video_star(ix: &Index<'_>, abi: Abi, accessory: usize, animated: usize) -> Fo
       .find(|c| c.value == Some(Val::Field(COMPONENT, context)))
       .and_then(|c| u32::try_from(c.imm?).ok())
       .ok_or("video render does not test its context")?;
-   let (finish, children) = player_finish(&body, &flow, out)?;
-   let (src, size) = media_args(&flow, id)?;
+   video_parts(
+      ix,
+      render,
+      (&body, &flow, call),
+      VideoContext::Field(at_offset(context)?),
+      no_accessory,
+      None,
+   )
+}
+
+/// The tag a small method compares its context, its second argument, with
+/// before handing it to the selector.
+fn context_tag(ix: &Index<'_>, method: usize) -> Option<u32> {
+   let context = ix.isa.arg(1)?;
+   let func = ix.function(method).filter(|func| func.size() <= 64)?;
+   func.head(4).iter().find_map(|step| {
+      match step.op {
+         Op::CmpMem {
+            base,
+            offset: 0,
+            size: 4,
+            value,
+         } if base == context => u32::try_from(value).ok(),
+         _ => None,
+      }
+   })
+}
+
+/// The render that names its element `media-{}-{}-autoplay` and calls
+/// `method` through the vtable of the component's `Rc<dyn _>`, the field
+/// after its value pointer.
+fn shared_video_star(ix: &Index<'_>, abi: Abi, method: usize, tag: u32) -> Found<VideoStar> {
+   const TEMPLATE: &[u8] = b"\x06media-\xc0\x01-\xc0\t-autoplay";
+   let template = crate::one("video element id template", &ix.text(TEMPLATE))?;
+   let render = ix
+      .loaders(template..template + 1)
+      .one("video element id renders")?
+      .start;
+   let body = Body::at(ix, abi, render).ok_or("video render is unreadable")?;
+   let flow = body.flow(ix);
+   let slots = ix.image.pointers_to(method);
+   let calls = flow
+      .calls
+      .iter()
+      .enumerate()
+      .filter_map(|(at, call)| {
+         let Some(Val::Inner(COMPONENT, vtable, offset)) = call.via else {
+            return None;
+         };
+         let offset = usize::try_from(offset).ok()?;
+         slots
+            .iter()
+            .any(|&slot| slot.checked_sub(offset).is_some_and(|table| is_vtable(ix, table)))
+            .then_some((at, vtable))
+      })
+      .collect();
+   let (at, vtable) = only(calls, "video accessory method calls")?;
+   let call = &flow.calls[at];
+   let (src, size) = props_args(&flow)?;
+   let shared = vtable
+      .checked_sub(8)
+      .ok_or("video accessory vtable is not a field")?;
+   video_parts(
+      ix,
+      render,
+      (&body, &flow, call),
+      VideoContext::Shared(at_offset(shared)?),
+      tag,
+      Some((src, size)),
+   )
+}
+
+/// The player props the render fills in its frame: the source as a `&str`
+/// borrowing the component's `String`, then the `f32` width and height.
+fn props_args(flow: &Flow) -> Found<(usize, usize)> {
+   let field = |slot: i64, size: usize| {
+      flow.fills.iter().find_map(|fill| {
+         match fill.value {
+            Val::Field(COMPONENT, at) if fill.slot == slot && fill.size == size => Some(at),
+            _ => None,
+         }
+      })
+   };
+   let found = flow
+      .fills
+      .iter()
+      .filter_map(|fill| {
+         let Val::Field(COMPONENT, width) = fill.value else {
+            return None;
+         };
+         if fill.size != 4 || field(fill.slot + 4, 4) != Some(width + 4) {
+            return None;
+         }
+         let ptr = field(fill.slot - 16, 8)?;
+         (field(fill.slot - 8, 8) == Some(ptr + 8)).then(|| (ptr.checked_sub(8), width))
+      })
+      .filter_map(|(src, width)| Some((src?, width)))
+      .collect::<std::collections::BTreeSet<_>>()
+      .into_iter()
+      .collect();
+   let (src, size) = only(found, "video props sizes")?;
+   Ok((at_offset(src)?, at_offset(size)?))
+}
+
+/// A `dyn` vtable's header: a drop function or none, then the value's size
+/// and its power-of-two alignment.
+fn is_vtable(ix: &Index<'_>, table: usize) -> bool {
+   let word = |at| ix.image.read_usize(table + at);
+   matches!(
+      (word(0), word(8), word(16)),
+      (Some(drop), Some(1..=0x10000), Some(align))
+         if (drop == 0 || ix.image.is_code(drop)) && align.is_power_of_two() && align <= 4096
+   )
+}
+
+/// The parts both renders share, from their accessory `call`.
+fn video_parts(
+   ix: &Index<'_>,
+   render: usize,
+   (body, flow, call): (&Body, &Flow, &flow::Call),
+   context: VideoContext,
+   no_accessory: u32,
+   props: Option<(usize, usize)>,
+) -> Found<VideoStar> {
+   let Some(Val::FieldAddr(COMPONENT, favorite)) = call.int(2) else {
+      return Err("video accessory has no metadata".to_owned());
+   };
+   let Some(Val::Frame(out)) = call.int(0) else {
+      return Err("video accessory has no slot".to_owned());
+   };
+   let Some(Val::Field(COMPONENT, id)) = call.int(3) else {
+      return Err("video accessory id is not a field".to_owned());
+   };
+   let (finish, children) = player_finish(body, flow, out)?;
+   let (src, size) = match props {
+      Some(props) => props,
+      None => media_args(flow, id)?,
+   };
    Ok(VideoStar {
       render,
       finish,
       children,
       div_size: div_size(ix, children)?,
-      context: at_offset(context)?,
+      context,
       no_accessory,
       favorite: at_offset(favorite)?,
       id: at_offset(id)?,
@@ -373,22 +670,6 @@ fn div_size(ix: &Index<'_>, children: usize) -> Found<usize> {
    }
 }
 
-/// `MediaKind`'s discriminant for `name`, from its one serializer that also
-/// names `embed_thumbnail`.
-fn media_kind(ix: &Index<'_>, name: &[u8]) -> Found<u8> {
-   let kinds = serde_layout::serializers(ix, b"MediaKind", &[])?
-      .into_iter()
-      .filter(|func| {
-         func.steps().iter().any(|s| {
-            matches!(s.op, Op::Addr { target, .. }
-               if ix.image.read(target, 15) == Some(b"embed_thumbnail"))
-         })
-      })
-      .collect::<Vec<_>>();
-   let value = serde_layout::variant(ix, crate::one("MediaKind serializer", &kinds)?, name)?;
-   u8::try_from(value).map_err(|_| format!("MediaKind discriminant {value} is not a byte"))
-}
-
 fn validate_ranges(size: usize, ranges: &mut [(usize, usize)]) -> Found<()> {
    ranges.sort_unstable_by_key(|&(start, _)| start);
    let mut end = 0;
@@ -406,13 +687,37 @@ fn validate_ranges(size: usize, ranges: &mut [(usize, usize)]) -> Found<()> {
 
 /// The GIF accessory selector, its GIF format and the animated media renderer
 /// that calls it.
+///
+/// From build 101321 the renderer calls it through its item's trait object,
+/// so where no callee has its shape, every small function with a byte compare
+/// in its head is tried.
 fn accessory_selector(ix: &Index<'_>, abi: Abi) -> Found<(usize, u8, usize)> {
+   const HEAD: usize = 12;
    let render = ix.literal(b"media-anim-").one("animated media renderer")?;
-   let selectors = render
+   let shaped = |func: Func<'_>| Some((func.start, accessory_format(ix, abi, func)?));
+   let mut selectors = render
       .calls()
       .into_iter()
-      .filter_map(|target| Some((target, accessory_format(ix, abi, ix.function(target)?)?)))
-      .collect();
+      .filter_map(|target| shaped(ix.function(target)?))
+      .collect::<Vec<_>>();
+   if selectors.is_empty() {
+      selectors = ix
+         .heads(HEAD, |head| {
+            head.iter().any(|step| {
+               matches!(
+                  step.op,
+                  Op::Cmp {
+                     value: 0..=0xFF,
+                     ..
+                  } | Op::CmpMem { size: 1, .. }
+               )
+            })
+         })
+         .iter()
+         .filter(|func| func.size() <= 256)
+         .filter_map(|&func| shaped(func))
+         .collect();
+   }
    let (target, format) = only(selectors, "GIF accessory selectors")?;
    Ok((target, format, render.start))
 }
@@ -693,7 +998,15 @@ pub struct PosterStar {
 
 /// [`FavoriteMedia::poster`] with why it is `None`, for `sigscan check`.
 pub fn poster(ix: &Index<'_>, found: &FavoriteMedia) -> Found<PosterStar> {
-   poster_star(ix, Abi::of(ix.isa)?, found.render, &found.video)
+   let video = video(ix, found)?;
+   poster_star(ix, Abi::of(ix.isa)?, found.render, &video)
+}
+
+/// [`FavoriteMedia::video`] with why it is `None`, for `sigscan check`.
+pub fn video(ix: &Index<'_>, found: &FavoriteMedia) -> Found<VideoStar> {
+   let abi = Abi::of(ix.isa)?;
+   let (_, _, animated) = accessory_selector(ix, abi)?;
+   video_star(ix, abi, found.accessory, animated)
 }
 
 fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Found<PosterStar> {
@@ -744,7 +1057,10 @@ fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Fo
       push,
       element_size: element_size(ix, push)?,
       context_clone,
-      context_drop: context_drop(ix, vtable, video.context)?,
+      context_drop: match video.context {
+         VideoContext::Field(context) => context_drop(ix, vtable, context)?,
+         VideoContext::Shared(_) => return Err("poster context is shared".to_owned()),
+      },
       context_size,
    })
 }
@@ -1221,7 +1537,7 @@ fn item_stride(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
 #[cfg(test)]
 mod tests {
    use super::{
-      GifLayout,
+      gif_size,
       validate_ranges,
    };
 
@@ -1235,7 +1551,8 @@ mod tests {
 
    #[test]
    fn gif_favorite_size_covers_its_last_field() {
-      assert_eq!(GifLayout::new([0, 24, 48, 52, 56]).unwrap().size, 64);
-      assert!(GifLayout::new([0, 16, 48, 52, 56]).is_err());
+      let fields = |src| [(0, 24), (src, 24), (48, 4), (52, 4), (56, 1)];
+      assert_eq!(gif_size(&mut fields(24)).unwrap(), 64);
+      assert!(gif_size(&mut fields(16)).is_err());
    }
 }

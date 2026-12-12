@@ -20,6 +20,7 @@ let
     fenix = fenix.aarch64-darwin;
     inherit crane;
   };
+  members = import ./members.nix { inherit lib; };
   packages = import ./packages.nix {
     inherit pkgs;
     fenix = fenix.x86_64-linux;
@@ -95,7 +96,7 @@ let
         // cargo.windows arch cargo.crtStatic
         // {
           pname = "sunbird-windows-${arch}";
-          cargoExtraArgs = "--locked -p phoenix-loader -p phoenix-inject";
+          cargoExtraArgs = "--locked ${members.flags cargo.windowsApps}";
         }
       )
       ''
@@ -144,17 +145,12 @@ let
         install -Dm644 target/${arch}-unknown-linux-gnu/release/libphoenix.so $out/libphoenix-linux-${arch}.so
       '';
 
-  macos =
-    arch: target:
-    apple.check {
-      name = "site-macos-${arch}";
-      profile = "release";
-      cargoExtraArgs = "--locked --target ${target} -p phoenix-loader";
-      env.MACOSX_DEPLOYMENT_TARGET = "13.0";
-      loader = "${target}/release/libphoenix.dylib";
+  appleLoader =
+    target:
+    apple.loader target {
+      name = "site-${target}";
       inherit stamp;
       sign = true;
-      buildPhaseCargoCommand = "cargoWithProfile build $cargoExtraArgs";
     };
 
   parts = android // {
@@ -162,18 +158,9 @@ let
     windows-aarch64 = windows "aarch64";
     linux-x86_64 = linux "x86_64-linux";
     linux-aarch64 = linux "aarch64-linux";
-    macos-arm64 = macos "arm64" "aarch64-apple-darwin";
-    macos-x86_64 = macos "x86_64" "x86_64-apple-darwin";
-    ios = apple.check {
-      name = "site-ios";
-      profile = "release";
-      cargoExtraArgs = "--locked --target aarch64-apple-ios -p phoenix-loader";
-      env.IPHONEOS_DEPLOYMENT_TARGET = "16.0";
-      loader = "aarch64-apple-ios/release/libphoenix.dylib";
-      inherit stamp;
-      sign = true;
-      buildPhaseCargoCommand = "cargoWithProfile build $cargoExtraArgs";
-    };
+    macos-arm64 = appleLoader "macos-arm64";
+    macos-x86_64 = appleLoader "macos-x86_64";
+    ios = appleLoader "ios";
   };
 
   # Loaders up to 0.6.0 fetch these names, and get 0.5.1's stepping stone to the current loader.
@@ -211,34 +198,6 @@ let
     ''}
   '';
 
-  # web/external.json pins each release's external.json, which pins its plugin files.
-  downloads = pkgs.linkFarm "sunbird-external-plugins" (
-    lib.concatMap (
-      {
-        repo,
-        tag,
-        sha256,
-      }:
-      let
-        assets = "github.com/${repo}/releases/download/${tag}/";
-        list = builtins.fetchurl {
-          url = "https://${assets}external.json";
-          inherit sha256;
-        };
-      in
-      [
-        {
-          name = "${assets}external.json";
-          path = list;
-        }
-      ]
-      ++ map (plugin: {
-        name = lib.removePrefix "https://" plugin.url;
-        path = pkgs.fetchurl { inherit (plugin) url sha256; };
-      }) (lib.importJSON list)
-    ) (lib.importJSON ../web/external.json)
-  );
-
   # web/discord.json's `loaders`, unpacked like scripts/old-loaders.sh does from each release's
   # site.tar.gz, whose sha256 the map pins.
   loaders =
@@ -268,7 +227,7 @@ let
       "mkdir $out\n" + lib.concatStrings (lib.mapAttrsToList unpack releases)
     );
 
-  site = packages.plugins.override { inherit natives downloads loaders; };
+  site = packages.plugins.override { inherit natives loaders; };
 in
 pkgs.runCommand "sunbird-site${lib.optionalString prerelease "-prerelease"}"
   {
@@ -277,7 +236,6 @@ pkgs.runCommand "sunbird-site${lib.optionalString prerelease "-prerelease"}"
       inherit
         parts
         natives
-        downloads
         loaders
         site
         ;

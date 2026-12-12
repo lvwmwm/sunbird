@@ -1,6 +1,9 @@
-//! The composer's autocomplete state and its serializable mention suggestion.
+//! The composer's autocomplete state and the layout of its mention suggestion.
 
-use std::collections::BTreeSet;
+use std::collections::{
+   BTreeSet,
+   HashMap,
+};
 
 use iced_x86::{
    Decoder,
@@ -29,7 +32,6 @@ use crate::{
       copies,
       regs_of,
       seeded_steps,
-      serde_layout,
    },
    one,
    only,
@@ -148,10 +150,16 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
       (query, STRING),
       (items, STRING),
    ])?;
-   let (label, insert, absent) = mention(ix, item_size)?;
-   if !rewrites_mention(ix, &steps, insert) {
-      return Err("zero item is not a mention suggestion".into());
-   }
+   let ItemDrop {
+      strings: [first, second],
+      absent,
+   } = item_drop(ix, build, item_size)?;
+   let rewrites = |at| rewrites_mention(ix, &steps, at);
+   let (label, insert) = match (rewrites(first), rewrites(second)) {
+      (false, true) => (first, second),
+      (true, false) => (second, first),
+      _ => return Err("autocomplete insert String is not the one a mention rewrites".into()),
+   };
    Ok(Autocomplete {
       build,
       state_size,
@@ -252,96 +260,157 @@ fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, us
    None
 }
 
-fn mention(ix: &Index<'_>, size: usize) -> Found<(usize, usize, Vec<usize>)> {
-   const OPTIONS: [&[u8]; 8] = [
-      b"secondary",
-      b"avatar",
-      b"surrogate",
-      b"section",
-      b"mention",
-      b"discriminator",
-      b"static_route",
-      b"avatar_discriminator",
-   ];
-   let func = serde_layout::serializer(ix, b"AutocompleteItem", &[b"name", b"insert"])?;
-   let steps = func.steps();
-   let offset = |name| serde_layout::offset(ix, &steps, name);
-   let ser = |name| serde_layout::field_serializer(ix, &steps, name);
-   let (label, insert) = (offset(b"name")?, offset(b"insert")?);
-   let string = ser(b"name")?;
-   if string != ser(b"insert")? || !serde_layout::serializes_string(ix, string)? {
-      return Err("autocomplete name or insert String changed".into());
-   }
-   let option = ser(b"secondary")?;
-   let compared = |serializer, disp, width, imm| -> Found<()> {
-      let value = ix.isa.arg(3).ok_or("no serde value register")?;
-      let steps = seeded_steps(ix, ix.func(serializer)?.steps(), &[(value, 0)]);
-      if steps.iter().zip(regs_of(ix, &steps)).any(|(step, regs)| matches!(step.op,
-         Op::CmpMem {base, offset, size, value}
-         if size == width && value == imm && arg_offset(regs[usize::from(base)]).and_then(|base| base.checked_add(offset)) == Some(disp))) {
-         Ok(())
-      } else { Err("autocomplete optional field niche changed".into()) }
-   };
-   compared(option, 0, 8, u64::MAX)?;
-   // Both Option integers test their tag against Some (1). Option<bool> uses 2 for
-   // None, so zero is a valid false for it and for the plain animated flag.
-   compared(ser(b"id")?, 0, 4, 1)?;
-   compared(ser(b"color")?, 0, 4, 1)?;
-   compared(ser(b"bot")?, 0, 1, 2)?;
-   let kind = ix
-      .func(ser(b"kind")?)?
-      .calls()
-      .into_iter()
-      .filter_map(|at| ix.func(at).ok())
-      .any(|kind| serde_layout::variant(ix, kind, b"user") == Ok(0));
-   if !kind {
-      return Err("autocomplete user kind changed".into());
-   }
-   let id = offset(b"id")?;
-   let mut fields = vec![
-      (id, 16),
-      (label, STRING),
-      (insert, STRING),
-      (offset(b"color")?, 8),
-      (offset(b"animated")?, 1),
-      (offset(b"bot")?, 1),
-      (offset(b"kind")?, 1),
-   ];
-   let mut absent = Vec::new();
-   for key in OPTIONS {
-      if ser(key)? != option {
-         return Err("autocomplete optional String changed".into());
+/// How deep [`item_drop`] looks below the builder for the item's drop glue.
+const DROP_DEPTH: usize = 4;
+
+/// The item's owned fields, read off `drop_in_place::<AutocompleteItem>`,
+/// which the builder reaches when it replaces the previous items. Its body
+/// is one call per field with the field's address:
+///
+/// ```text
+/// drop(item): string(item + 0x10); option(item + 0x40); ..; string(item + 0x28);
+///             ..; jmp avatar(item + 0x100)
+/// option(s):  cmp qword [s], -1; jne string
+/// avatar(a):  cmp qword [a + 8], -1; je ret; a += 8; jmp string
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+struct ItemDrop {
+   /// The two plain `String`s, label and insert in some order.
+   strings: [usize; 2],
+   /// Words set to `u64::MAX` for an absent field.
+   absent:  Vec<usize>,
+}
+
+fn item_drop(ix: &Index<'_>, build: usize, size: usize) -> Found<ItemDrop> {
+   let mut seen = BTreeSet::new();
+   let mut frontier = vec![build];
+   let mut found = Vec::new();
+   for _ in 0..DROP_DEPTH {
+      let mut next = Vec::new();
+      for func in frontier.into_iter().filter_map(|at| ix.func(at).ok()) {
+         for callee in func.calls() {
+            if seen.insert(callee) {
+               next.push(callee);
+               found.extend(drop_glue(ix, callee, size));
+            }
+         }
       }
-      let at = offset(key)?;
-      fields.push((at, STRING));
-      absent.push(at);
+      frontier = next;
    }
-   if let Ok(server) = offset(b"server_avatar") {
-      compared(ser(b"server_avatar")?, 8, 8, u64::MAX)?;
-      fields.push((server, 32));
-      absent.push(server.checked_add(8).ok_or("invalid server avatar")?);
+   found.dedup();
+   match <[ItemDrop; 1]>::try_from(found) {
+      Ok([drop]) => Ok(drop),
+      Err(found) => Err(format!("autocomplete item drops: {found:x?}")),
    }
-   let count = ix.isa.arg(3).ok_or("no serde field count")?;
+}
+
+/// `func` as an item drop, when every call it makes drops one field.
+fn drop_glue(ix: &Index<'_>, func: usize, size: usize) -> Option<ItemDrop> {
+   let func = ix.func(func).ok()?;
+   let item = ix.isa.arg(0)?;
+   let steps = seeded_steps(ix, func.flat_steps(), &[(item, 0)]);
    let regs = regs_of(ix, &steps);
-   let declared = steps
+   // Win64 spills the item to its frame and reloads it before each call.
+   let mut spills = HashMap::new();
+   let mut fields = Vec::new();
+   for (step, regs) in steps.iter().zip(&regs) {
+      let field = |value: Val| {
+         match value {
+            Val::Spilled { slot, bias } => spills.get(&slot).map(|&at: &isize| at + bias),
+            _ => arg_offset(value),
+         }
+      };
+      if let Op::Store {
+         value: Value::Reg(src),
+         base,
+         offset,
+         size: 8,
+      } = step.op
+         && let Val::Stack(frame) = regs[usize::from(base)]
+         && arg_offset(regs[usize::from(base)]).is_none()
+         && let Some(at) = arg_offset(regs[usize::from(src)])
+      {
+         spills.insert(frame + offset, at);
+         continue;
+      }
+      let (callee, tail) = match step.op {
+         Op::Call(target) => (target, false),
+         Op::Jump(target) if !(func.start..func.end).contains(&target) => (target, true),
+         Op::Ret => break,
+         _ => continue,
+      };
+      let field = usize::try_from(field(regs[usize::from(item)])?).ok()?;
+      fields.push((field, func.through_outlined(callee)?));
+      if tail {
+         break;
+      }
+   }
+   let callees = fields
       .iter()
-      .position(flow::calls)
-      .ok_or("no struct serialization")?;
-   if id != 0 || regs[declared][usize::from(count)] != Val::Imm(fields.len() as u64) {
-      return Err("autocomplete item has an unknown field or ID niche".into());
+      .map(|&(_, callee)| callee)
+      .collect::<BTreeSet<_>>();
+   let string = only(
+      callees
+         .iter()
+         .copied()
+         .filter(|&callee| niche_at(ix, callee).is_none())
+         .collect(),
+      "",
+   )
+   .ok()?;
+   let mut strings = Vec::new();
+   let mut absent = Vec::new();
+   for (field, callee) in fields {
+      if callee == string {
+         strings.push(field);
+         continue;
+      }
+      let niche = niche_at(ix, callee)?;
+      if !reaches(ix, callee, string) {
+         return None;
+      }
+      absent.push(field.checked_add(niche)?);
    }
-   ranges(size, &mut fields)?;
-   // The only unused bytes are trailing alignment padding. Unknown fields fail
-   // closed.
-   if !size.is_multiple_of(8)
-      || fields.windows(2).any(|f| f[0].0 + f[0].1 != f[1].0)
-      || fields
-         .last()
-         .is_none_or(|&(at, len)| size - (at + len) >= 8)
-   {
-      return Err("autocomplete item contains unaccounted storage".into());
+   let strings: [usize; 2] = strings.try_into().ok()?;
+   let mut spans = strings
+      .iter()
+      .chain(&absent)
+      .map(|&at| (at, 8))
+      .collect::<Vec<_>>();
+   if absent.len() < 2 || ranges(size, &mut spans).is_err() {
+      return None;
    }
-   Ok((label, insert, absent))
+   absent.sort_unstable();
+   Some(ItemDrop { strings, absent })
+}
+
+/// Whether `func` calls, jumps or branches to `target`.
+fn reaches(ix: &Index<'_>, func: usize, target: usize) -> bool {
+   ix.func(func).is_ok_and(|func| {
+      func.steps().iter().any(
+         |step| matches!(step.op, Op::Call(at) | Op::Jump(at) | Op::Branch(at) if at == target),
+      )
+   })
+}
+
+/// Where a field drop tests its absent niche, as an offset from the address it
+/// takes: `cmp qword [field + niche], -1` before anything else it calls.
+fn niche_at(ix: &Index<'_>, func: usize) -> Option<usize> {
+   const HEAD: usize = 6;
+   let field = ix.isa.arg(0)?;
+   let steps = seeded_steps(ix, ix.func(func).ok()?.head(HEAD), &[(field, 0)]);
+   let regs = regs_of(ix, &steps);
+   steps.iter().zip(&regs).find_map(|(step, regs)| {
+      match step.op {
+         Op::CmpMem {
+            base,
+            offset,
+            size: 8,
+            value: u64::MAX,
+         } => usize::try_from(arg_offset(regs[usize::from(base)])?.checked_add(offset)?).ok(),
+         _ => None,
+      }
+   })
 }
 
 /// The builder refreshes a mention's insert String. Its loop maps both

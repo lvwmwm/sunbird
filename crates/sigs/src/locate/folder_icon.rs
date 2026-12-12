@@ -17,6 +17,13 @@ use crate::{
       },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       rail,
       scale_fade::ScaleFadeLayout,
    },
@@ -232,13 +239,16 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
    }
    layout.size = size;
    let folder_id = folder_id(ix, folders, grid)?;
+   let source = source_from_str(ix, img_new, layout.source)?;
+   Abi::sret(&[Ptr, Scalar]).check(ix, "folder icon source", source)?;
+   Abi::sret(&[Ptr, Scalar, Scalar]).check(ix, "folder id", folder_id)?;
    Ok(FolderGrid {
       grid,
       args: crate::locate::stack_arity(ix, &ix.func(grid)?),
       layer,
       mask_size,
       layout,
-      source: source_from_str(ix, img_new, layout.source)?,
+      source,
       folder_id,
       id: (ix.isa != Isa::Aarch64)
          .then(|| id_layout(ix, folder_id))

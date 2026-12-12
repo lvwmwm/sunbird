@@ -62,13 +62,13 @@ impl MessageHeader {
          self
             .sites
             .iter()
-            .filter(|site| site.producer == producer)
+            .filter(|site| site.producer == Some(producer))
             .count()
       };
       self
          .sites
          .iter()
-         .map(|site| site.producer)
+         .filter_map(|site| site.producer)
          .max_by_key(|&producer| users(producer))
    }
 }
@@ -79,8 +79,9 @@ pub struct HeaderSite {
    pub site:     usize,
    /// The row builder making the call, itself or through a helper.
    pub builder:  usize,
-   /// The function whose result is the name wrapper.
-   pub producer: usize,
+   /// The function whose result is the name wrapper, when the builders don't
+   /// inline it.
+   pub producer: Option<usize>,
    /// The message id sits at this offset from the frame at the call: `rbp` on
    /// Win64, the stack pointer elsewhere.
    pub slot:     usize,
@@ -150,7 +151,7 @@ pub fn message_header(ix: &Index<'_>) -> Found<MessageHeader> {
 /// Whether `func` wraps its second argument as a node child: a zero tag and
 /// the handle 8 bytes after it, both on the stack.
 fn is_child_node(ix: &Index<'_>, func: usize) -> bool {
-   const HEAD: usize = 8;
+   const HEAD: usize = 16;
    let Some(child) = ix.isa.arg(1) else {
       return false;
    };
@@ -265,7 +266,7 @@ fn name_site(
          continue;
       }
       if let Some((producer, callers)) = source(at) {
-         names.push((*step, producer, callers, frame_at(isa, &regs[at])));
+         names.push((*step, Some(producer), callers, frame_at(isa, &regs[at])));
       }
    }
    // From build 2383 each builder hands the name second to a helper only it
@@ -288,9 +289,10 @@ fn name_site(
          if callers.is_empty() || callers.iter().any(|caller| caller.start != builder) {
             continue;
          }
-         let Some((producer, users)) = source(at) else {
-            continue;
-         };
+         // From build 101557 the builders inline the producer, so the helper
+         // is told apart by adding the name it was handed.
+         let (producer, users) =
+            source(at).map_or((None, 0), |(producer, users)| (Some(producer), users));
          let inner = helper.flat_steps();
          let inner_regs = regs_of(ix, &inner);
          let sp = match regs[at][usize::from(isa.sp())] {
@@ -302,8 +304,9 @@ fn name_site(
                continue;
             }
             let adds_name = carries(isa, &inner, site, child, child)
-               || feeder(isa, &inner, site, child)
-                  .is_some_and(|(from, _)| carries(isa, &inner, from, child, node));
+               || producer.is_some()
+                  && feeder(isa, &inner, site, child)
+                     .is_some_and(|(from, _)| carries(isa, &inner, from, child, node));
             if adds_name {
                let frame = sp
                   .zip(frame_at(isa, &inner_regs[site]))
@@ -642,7 +645,7 @@ pub fn name_color(ix: &Index<'_>, header: &MessageHeader) -> Found<NameColor> {
    let mut producers = header
       .sites
       .iter()
-      .map(|site| site.producer)
+      .filter_map(|site| site.producer)
       .collect::<Vec<_>>();
    producers.sort_unstable();
    producers.dedup();

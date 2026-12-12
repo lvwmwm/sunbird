@@ -6,7 +6,18 @@
 
 use crate::{
    Found,
-   index::Index,
+   one,
+   index::{
+      Func,
+      Index,
+      Op,
+      Step,
+      Value,
+   },
+   locate::abi::{
+      Abi,
+      Arg,
+   },
 };
 
 /// `HandleCell::set_current` panics with this once entered `usize::MAX` deep.
@@ -28,22 +39,40 @@ pub struct TokioContext {
 ///
 /// `try_set_current` is the small function that reads the context thread-local and then calls
 /// `set_current`, and `try_current` the other small one that reads it first and clones the handle
-/// with a callee `set_current` shares.
+/// with a callee `set_current` shares. 2.0.101557 inlines the thread-local read, see
+/// [`inlined_context`].
 pub fn tokio_context(ix: &Index<'_>) -> Found<TokioContext> {
+   let context = entry_points(ix)?;
+   Abi::sret(&[]).check(ix, "try_current", context.try_current)?;
+   Abi::sret(&[Arg::Ptr]).check(ix, "try_set_current", context.try_set_current)?;
+   Ok(context)
+}
+
+fn entry_points(ix: &Index<'_>) -> Found<TokioContext> {
    let setters = ix.literal(ENTER_DEPTH);
    if setters.is_empty() {
       return Err("no function loads the enter depth panic".to_owned());
    }
    let mut entered = Vec::new();
+   let mut inlined = Vec::new();
    for setter in setters.iter() {
       for caller in setter.callers() {
          let calls = caller.calls();
+         if caller.size() > WRAPPER_MOST || calls.len() > 4 {
+            continue;
+         }
          // arm64 adds calls to outlined compares and copies after it.
-         if caller.size() <= WRAPPER_MOST && calls.len() <= 4 && calls.get(1) == Some(&setter.start)
-         {
+         if calls.get(1) == Some(&setter.start) {
             entered.push((caller, calls[0], *setter));
+         } else if calls.first() == Some(&setter.start)
+            && let Some(&init) = calls.get(1)
+         {
+            inlined.push((caller, init, setter.start));
          }
       }
+   }
+   if entered.is_empty() {
+      return inlined_context(ix, inlined);
    }
    entered.sort_by_key(|(func, ..)| func.start);
    entered.dedup_by_key(|(func, ..)| func.start);
@@ -73,4 +102,101 @@ pub fn tokio_context(ix: &Index<'_>) -> Found<TokioContext> {
       try_current:     current.start,
       try_set_current: try_set_current.start,
    })
+}
+
+/// The entry points once the context's thread-local read is inlined.
+///
+/// `try_set_current` calls `set_current` first, then the thread-local's lazy initializer when
+/// the context is not yet registered. `try_current` is the other small reader of that same
+/// thread-local, registered with the same key or through an accessor that is, that never
+/// enters, stores [`NO_RUNTIME`] as its result's tag and clones the handle's `Arc` atomically.
+fn inlined_context(
+   ix: &Index<'_>,
+   mut entered: Vec<(Func<'_>, usize, usize)>,
+) -> Found<TokioContext> {
+   entered.sort_by_key(|(func, ..)| func.start);
+   entered.dedup_by_key(|(func, ..)| func.start);
+   let (try_set_current, init, setter) = match <[_; 1]>::try_from(entered) {
+      Ok([only]) => only,
+      Err(found) => {
+         return Err(format!(
+            "{} small callers of set_current read a thread-local first",
+            found.len()
+         ));
+      },
+   };
+   let key = init_key(ix, &try_set_current, init).ok_or("try_set_current registers no key")?;
+   let readers = ix.func(init)?.callers().filter(|func| {
+      func.start != try_set_current.start
+         && func.size() <= WRAPPER_MOST
+         && init_key(ix, func, init) == Some(key)
+   });
+   // Windows arm64 keeps the read in an accessor `try_current` calls first.
+   let accessors = readers.iter().map(|func| func.start).collect::<Vec<_>>();
+   let called = readers
+      .callers()
+      .filter(|func| func.calls().first().is_some_and(|first| accessors.contains(first)));
+   let mut currents = readers
+      .iter()
+      .chain(called.iter())
+      .filter(|func| {
+         func.size() <= WRAPPER_MOST
+            && !func.calls().contains(&setter)
+            && clones_on_success(&func.steps())
+      })
+      .copied()
+      .collect::<Vec<_>>();
+   currents.dedup_by_key(|func| func.start);
+   one("try_current", &currents).map(|current| TokioContext {
+      try_current:     current.start,
+      try_set_current: try_set_current.start,
+   })
+}
+
+/// The key `func` registers its thread-local with: the last address loaded into the
+/// initializer's second argument, or the last global read, before it calls `init`.
+fn init_key(ix: &Index<'_>, func: &Func<'_>, init: usize) -> Option<usize> {
+   let key_arg = ix.isa.arg(1)?;
+   let mut last = None;
+   for step in func.steps() {
+      match step.op {
+         Op::Addr { reg, target } if reg == key_arg => last = Some(target),
+         Op::Global {
+            target,
+            store: false,
+         } => last = Some(target),
+         Op::Call(callee) if callee == init => return last,
+         _ => {},
+      }
+   }
+   None
+}
+
+/// `Handle::try_current()`'s error tag.
+const NO_RUNTIME: u64 = 2;
+
+/// Whether `steps` store [`NO_RUNTIME`] as an 8-byte tag at a result's start and touch a count
+/// atomically.
+fn clones_on_success(steps: &[Step]) -> bool {
+   let mut imms = [None; 32];
+   let mut tags = false;
+   for step in steps {
+      match step.op {
+         Op::Imm { reg, value } => imms[usize::from(reg) % 32] = Some(value),
+         Op::Store {
+            value,
+            offset: 0,
+            size: 8,
+            ..
+         } => {
+            let stored = match value {
+               Value::Imm(imm) => Some(imm),
+               Value::Reg(reg) => imms[usize::from(reg) % 32],
+            };
+            tags |= stored == Some(NO_RUNTIME);
+         },
+         _ => {},
+      }
+   }
+   tags && steps.iter().any(|step| matches!(step.op, Op::Atomic { .. }))
 }

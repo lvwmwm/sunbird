@@ -5,35 +5,35 @@
 }:
 
 let
-  inherit (import ./apple.nix { inherit pkgs fenix crane; }) check macosCrates;
+  apple = import ./apple.nix { inherit pkgs fenix crane; };
+  members = import ./members.nix { inherit (pkgs) lib; };
+  macos = [
+    "phoenix-hook"
+    "phoenix-sigs"
+    "phoenix-runtime"
+    "phoenix-runtime-desktop"
+    "phoenix-ui-desktop"
+    "phoenix-loader"
+  ];
 in
 {
-  ios-loader = check {
+  ios-loader = apple.loader "ios" {
     name = "ios-loader";
-    profile = "release";
-    cargoExtraArgs = "--locked --target aarch64-apple-ios -p phoenix-loader";
-    env.IPHONEOS_DEPLOYMENT_TARGET = "16.0";
-    loader = "aarch64-apple-ios/release/libphoenix.dylib";
-    buildPhaseCargoCommand = ''
-      cargoWithProfile clippy $cargoExtraArgs
-      cargoWithProfile build $cargoExtraArgs
-    '';
+    clippy = true;
   };
 
-  ios-sim-loader = check {
+  ios-sim-loader = apple.loader "simulator" {
     name = "ios-sim-loader";
     profile = "dev-fast";
-    cargoExtraArgs = "--locked --target aarch64-apple-ios-sim -p phoenix-loader";
-    env.IPHONEOS_DEPLOYMENT_TARGET = "18.0";
-    loader = "aarch64-apple-ios-sim/dev-fast/libphoenix.dylib";
-    buildPhaseCargoCommand = "cargoWithProfile build $cargoExtraArgs";
   };
 
-  macos = check {
+  macos = apple.check {
     name = "macos";
+    os = "macos";
+    roots = macos ++ [ "sigscan" ];
     profile = "dev-fast";
     tests = true;
-    cargoExtraArgs = "--locked ${macosCrates}";
+    cargoExtraArgs = "--locked ${members.flags macos}";
     loader = "dev-fast/libphoenix.dylib";
     buildPhaseCargoCommand = ''
       cargoWithProfile clippy $cargoExtraArgs -p sigscan --no-deps -- -D warnings
@@ -42,12 +42,5 @@ in
     '';
   };
 
-  macos-x86_64-loader = check {
-    name = "macos-x86_64-loader";
-    profile = "release";
-    cargoExtraArgs = "--locked --target x86_64-apple-darwin -p phoenix-loader";
-    env.MACOSX_DEPLOYMENT_TARGET = "13.0";
-    loader = "x86_64-apple-darwin/release/libphoenix.dylib";
-    buildPhaseCargoCommand = "cargoWithProfile build $cargoExtraArgs";
-  };
+  macos-x86_64-loader = apple.loader "macos-x86_64" { name = "macos-x86_64-loader"; };
 }

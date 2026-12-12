@@ -125,6 +125,7 @@ fn submit(field: Field) {
    }
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per press")]
 fn press(pressed: Press) {
    if matches!(
       pressed,
@@ -226,6 +227,10 @@ fn press(pressed: Press) {
       Press::ToggleChannel => toggle_channel(),
       Press::SetPluginFilter(filter) => settings().plugin_filter = filter,
       Press::SetCatalogFilter(filter) => settings().catalog_filter = filter,
+      Press::ToggleHideInstalled => {
+         let mut settings = settings();
+         settings.hide_installed = !settings.hide_installed;
+      },
       Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
       Press::StartDiscordUpdate => {
          #[cfg(target_os = "android")]

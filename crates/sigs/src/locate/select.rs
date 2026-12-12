@@ -14,6 +14,13 @@ use crate::{
       Op,
    },
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       copies,
       gpui::anchored,
       gpui_layout::handler_store,
@@ -51,7 +58,22 @@ pub struct Select {
    pub on_change:   usize,
 }
 
+impl Select {
+   /// `self`, once each function the runtime calls still takes what it
+   /// passes.
+   fn checked(self, ix: &Index<'_>) -> Found<Self> {
+      Abi::sret(&[Ptr, Scalar]).check(ix, "Select::new", self.new)?;
+      Abi::sret(&[Ptr, Ptr]).check(ix, "Select::into_any", self.into_any)?;
+      Abi::sret(&[Ptr, Scalar, Ptr]).check(ix, "SelectOption::new", self.option_new)?;
+      Ok(self)
+   }
+}
+
 pub fn select(ix: &Index<'_>) -> Found<Select> {
+   builders(ix)?.checked(ix)
+}
+
+fn builders(ix: &Index<'_>) -> Found<Select> {
    let (page, anchor, hit) = anchored(ix, ANCHOR)?;
    let steps = page.steps();
    let calls = page.calls_at();

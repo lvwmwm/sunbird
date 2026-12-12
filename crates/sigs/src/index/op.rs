@@ -64,6 +64,23 @@ impl Isa {
       }
    }
 
+   /// The argument, as [`Isa::arg`] and [`crate::locate::stack_arg`] count
+   /// them, that integer argument `index` is when `floats` float arguments
+   /// come before it: Win64 gives every argument the next place, System V and
+   /// arm64 count each kind apart.
+   #[must_use]
+   #[cfg_attr(
+      not(desktop_locators),
+      expect(unused_variables, reason = "only Win64, a desktop target, counts floats")
+   )]
+   pub const fn int_arg(self, index: usize, floats: usize) -> usize {
+      match self {
+         #[cfg(desktop_locators)]
+         Self::X86_64 { win64: true } => index + floats,
+         _ => index,
+      }
+   }
+
    /// The register a function returning through a slot receives it in: `x8`
    /// on arm64, the first argument elsewhere.
    #[must_use]

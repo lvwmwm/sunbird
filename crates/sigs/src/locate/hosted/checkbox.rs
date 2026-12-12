@@ -19,6 +19,13 @@ use crate::{
       },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       gpui::anchored,
       gpui_layout::handler_store,
       hosted::{
@@ -159,6 +166,8 @@ fn read(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
    if on_change + 16 > size {
       return Err(format!("on_change at {on_change:#x} past a {size:#x}-byte Checkbox"));
    }
+   Abi::sret(&[Ptr, Scalar, Ptr, Scalar]).check(ix, "Checkbox::new", new.call.callee)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Checkbox::into_any", into_any)?;
    Ok(Some(Checkbox {
       new: new.call.callee,
       into_any,

@@ -47,9 +47,10 @@ pub fn auto_pause(ix: &Index<'_>) -> Found<CodePatch> {
          .iter()
          .position(|step| step.at == site)
          .ok_or_else(|| format!("spotify auto pause call {site:#x} does not decode"))?;
-      let Some(Op::Offset { reg, base, offset }) = at.checked_sub(1).map(|lend| steps[lend].op)
-      else {
-         return Err(format!("spotify auto pause call {site:#x} passes no local's address"));
+      let (reg, base, offset) = match at.checked_sub(1).map(|lend| steps[lend].op) {
+         Some(Op::Offset { reg, base, offset }) => (reg, base, offset),
+         Some(Op::Move { dst, src }) if src == ix.isa.sp() => (dst, src, 0),
+         _ => return Err(format!("spotify auto pause call {site:#x} passes no local's address")),
       };
       let kept = steps[at + 1..]
          .iter()
@@ -68,11 +69,13 @@ pub fn auto_pause(ix: &Index<'_>) -> Found<CodePatch> {
 }
 
 const fn takes_slot(op: Op, base: Reg, offset: isize) -> bool {
-   matches!(
-      op,
-      Op::Offset { base: b, offset: o, .. } | Op::Load { base: b, offset: o, .. }
-         if b == base && o == offset
-   )
+   match op {
+      Op::Offset { base: b, offset: o, .. } | Op::Load { base: b, offset: o, .. } => {
+         b == base && o == offset
+      },
+      Op::Move { src, .. } => src == base && offset == 0,
+      _ => false,
+   }
 }
 
 /// Whether `op` calls an arm64 outlined stub (a few frameless instructions

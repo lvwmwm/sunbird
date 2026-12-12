@@ -17,6 +17,7 @@ let
       ../Cargo.toml
       ../Cargo.lock
       ../crates
+      ../docs/element-rules.md
       ../wit
     ];
   };
@@ -146,6 +147,10 @@ in
       "BINDGEN_EXTRA_CLANG_ARGS_${env}" = "--target=${clangTarget}28 --sysroot=${ndkSysroot}";
     };
 
+  windowsApps = [
+    "phoenix-loader"
+    "phoenix-inject"
+  ];
   windows =
     arch: rustflags:
     let
@@ -165,20 +170,6 @@ in
         pkgs.llvmPackages.clang-unwrapped
         pkgs.llvmPackages.bintools-unwrapped
       ];
-      cargoExtraArgs =
-        "--locked "
-        + lib.concatMapStringsSep " " (crate: "-p ${crate}") [
-          "phoenix-hook"
-          "phoenix-sigs"
-          "phoenix-runtime"
-          "phoenix-runtime-desktop"
-          "phoenix-ui-desktop"
-          "phoenix-loader"
-          "phoenix-inject"
-          "phoenix-wire"
-          "phoenix-ui-mobile"
-          "phoenix-themes"
-        ];
       CARGO_BUILD_TARGET = target;
       "CARGO_TARGET_${lib.toUpper env}_LINKER" = "lld-link";
       "CARGO_TARGET_${lib.toUpper env}_RUSTFLAGS" = toString (

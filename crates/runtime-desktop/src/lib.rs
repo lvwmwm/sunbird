@@ -14,7 +14,7 @@ mod call_buttons;
 mod call_idle;
 mod channel_gate;
 mod channels;
-mod client_commands;
+mod clients;
 mod commands;
 mod completions;
 mod composer;
@@ -28,7 +28,11 @@ mod discord_pins;
 #[cfg(any(windows, target_os = "linux"))] mod discord_prompt;
 #[cfg(any(windows, target_os = "linux"))] mod discord_update;
 mod discord_version;
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "../../inject/src/distro.rs"]
+mod distro;
 mod edge_scroll;
+mod elements;
 mod double_click;
 mod emoji;
 #[cfg(x86_desktop)]
@@ -70,6 +74,8 @@ mod onboarding;
 mod os;
 mod pending_delete;
 mod reactions;
+#[cfg(any(x86_desktop, target_os = "macos"))]
+mod read_state;
 mod ready;
 mod recovery;
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -94,6 +100,7 @@ mod super_reactions;
 #[cfg(target_os = "linux")]
 mod titlebar;
 mod toolbar;
+mod unread_badge;
 mod user_link;
 mod user_panel;
 #[cfg(windows)]
@@ -120,7 +127,10 @@ use std::{
       Mutex,
       PoisonError,
    },
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -484,7 +494,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gif_menu", || gif_menu::install(&image, &ix));
    feature("completions", || completions::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
-   feature("client_commands", || client_commands::install(&image, &ix));
+   feature("clients", || clients::install(&image, &ix));
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   feature("mark_read", || read_state::install(&ix));
    feature("builtin_commands", || builtins::install(&image, &ix));
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
@@ -493,11 +505,11 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("channels", || channels::install(&image, &ix));
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
-      feature("message", || message::install(&ix));
    } else {
       #[cfg(arm64_desktop)]
       feature("headers", || headers::arm64::install(&image, &ix));
    }
+   feature("unread_badge", || unread_badge::install(&image, &ix));
    feature("counts", || counts::install(&image, &ix));
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("folder_icons", || folder_icons::install(&image, &ix));
@@ -541,6 +553,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
+   feature("element_rules", || elements::install(&image, &ix));
    feature("window_frames", || frames::install(&ix));
    feature("os_redraw", || Os::install(&image, &ix));
    #[cfg(target_os = "macos")]
@@ -579,8 +592,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       });
       feature("pending_delete", || pending_delete::install(&image, &ix));
    }
-   #[cfg(arm64_desktop)]
-   feature("message_writer", || message::writer::install(&ix));
+   feature("message", || message::install(&ix));
    health::log_summary();
    located::save();
    // The indexes are tens of MB and nothing reads them after startup.
@@ -799,23 +811,9 @@ impl Platform for Desktop {
       discord::authorize(request)
    }
 
-   fn command(&self, name: &str, request: &str) -> Result<String, DiscordError> {
-      client_commands::run(request).map_err(|err| {
-         match err {
-            client_commands::Error::Unavailable => DiscordError::NoCommands,
-            client_commands::Error::Pending => {
-               DiscordError::CommandPending {
-                  name: name.to_owned(),
-               }
-            },
-            client_commands::Error::Reply => {
-               DiscordError::Command {
-                  name:    name.to_owned(),
-                  message: "the reply is not UTF-8".to_owned(),
-               }
-            },
-         }
-      })
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   fn mark_read(&self, guilds: &[u64]) -> Result<(), DiscordError> {
+      read_state::mark_read(guilds)
    }
 
    fn front_account(&self) -> FrontAccount {
@@ -1317,6 +1315,10 @@ impl Platform for Desktop {
       unsafe { staff::apply(store) };
    }
 
+   fn deliver(&self, event: &str, data: &str, expires: Instant) {
+      gateway_send::inject_raw(event, data, expires);
+   }
+
    fn started(&self, _first_run: bool, _plugins: &[String]) {
       // The start thread usually gets here before Discord's first frame, so a
       // hidden saved theme doesn't flash.
@@ -1516,9 +1518,6 @@ impl Platform for Desktop {
                modal_rendered: modal::rendered(),
             }))
          },
-         // A libdiscord command (`{"type": name, ...args}`) and its JSON reply,
-         // for developing plugins. Like `/eval`, it acts as the account.
-         ("POST", "/commands") => Some(command_route(&request.body)),
          ("GET", "/themes/tokens") => {
             let names = remote::query_param(&request.query, "names").and_then(|raw| {
                let list: Vec<String> = raw
@@ -1598,12 +1597,12 @@ impl Platform for Desktop {
 
    fn routes(&self) -> &'static str {
       if cfg!(all(target_os = "macos", debug_assertions)) {
-         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET \
-          /ui/screen, POST /ui/input"
+         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, GET /themes/tokens, \
+          POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET /ui/screen, POST \
+          /ui/input"
       } else {
-         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
+         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, GET /themes/tokens, \
+          POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
       }
    }
 
@@ -2055,17 +2054,4 @@ fn install_update(
          failed_plugins.join("; ")
       )
    })
-}
-
-/// Runs the JSON command in `body` for the debug shell's `POST /commands`.
-fn command_route(body: &[u8]) -> remote::Reply {
-   match client_commands::run(&String::from_utf8_lossy(body)) {
-      Ok(reply) => {
-         serde_json::from_str::<serde_json::Value>(&reply).map_or_else(
-            |_| remote::err("502 Bad Gateway", "the command answered with invalid JSON"),
-            |reply| remote::ok_json(&reply),
-         )
-      },
-      Err(err) => remote::err("409 Conflict", &format!("{err:?}")),
-   }
 }

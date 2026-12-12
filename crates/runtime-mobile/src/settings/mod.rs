@@ -209,6 +209,8 @@ enum Press {
    SetPluginFilter(PluginFilter),
    /// The Plugin Catalog page's All/Supported/Unsupported filter.
    SetCatalogFilter(CatalogFilter),
+   /// Whether the install page leaves out the plugins that are already on.
+   ToggleHideInstalled,
    Back,
 }
 
@@ -341,6 +343,8 @@ struct Settings {
    plugin_filter:  PluginFilter,
    /// Which catalog entries the Plugin Catalog page lists.
    catalog_filter: CatalogFilter,
+   /// Whether the install page leaves out the plugins that are already installed.
+   hide_installed: bool,
 }
 
 static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
@@ -364,6 +368,7 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
       installing:     Vec::new(),
       plugin_filter:  PluginFilter::All,
       catalog_filter: CatalogFilter::All,
+      hide_installed: false,
    })
 });
 

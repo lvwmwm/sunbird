@@ -2,7 +2,7 @@
 
 let
   inherit (pkgs) lib rustPlatform;
-  src = lib.fileset.toSource {
+  fullSource = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
       ../Cargo.toml
@@ -13,12 +13,13 @@ let
   workspace = (lib.importTOML ../Cargo.toml).workspace;
   inherit (workspace.package) version;
   sunhook = import ./sunhook.nix { inherit lib; };
+  members = import ./members.nix { inherit lib; };
   cargoDeps = rustPlatform.importCargoLock {
     lockFile = ../Cargo.lock;
     allowBuiltinFetchGit = true;
   };
   buildCli =
-    pname:
+    pname: src:
     let
       packageFlags = [
         "-p"
@@ -40,22 +41,28 @@ let
         ln -s ${sunhook}/shadowhook shadowhook
       '';
       meta.mainProgram = pname;
+      postPatch = members.stub;
     };
 in
 rec {
   default = patcher;
-  patcher = buildCli "patcher";
-  sigscan = buildCli "sigscan";
+  patcher = buildCli "patcher" fullSource;
+  sigscan = buildCli "sigscan" fullSource;
   patcher-web = pkgs.callPackage ./patcher-web.nix {
     inherit
       fenix
-      src
       version
       cargoDeps
       ;
+    src = fullSource;
   };
   plugins = pkgs.callPackage ./plugins.nix {
     inherit fenix version;
-    pluginPack = buildCli "plugin-pack";
+    pluginPack = buildCli "plugin-pack" (
+      members.source {
+        roots = [ "plugin-pack" ];
+        config = false;
+      }
+    );
   };
 }

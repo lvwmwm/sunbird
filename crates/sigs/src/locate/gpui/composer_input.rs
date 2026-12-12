@@ -455,9 +455,11 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
          },
          _ => None,
       };
+      let window = &body[at..body.len().min(at + 20)];
       let mut clone = None;
+      let mut cloned = false;
       let mut read = None;
-      trace(ix, &body[at..body.len().min(at + 20)], |s, regs| {
+      trace(ix, window, |s, regs| {
          if let Op::Call(target) = s.op {
             if let Some(out) = clone.take()
                && argument(ix, regs, 0) == out
@@ -466,17 +468,34 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
             } else if saved.contains(&regs.get(pane)) || reloaded.as_ref() == Some(&regs.get(pane))
             {
                clone = Some(regs.get(slot));
+               cloned = true;
             }
          }
       });
       read
          .and_then(|target| ix.func(target).ok())
-         .is_some_and(|get| {
-            steps(ix, &get).iter().any(|s| {
-               matches!(s.op, Op::Addr { target, .. }
-            if ix.image.read(target, RICH.len()) == Some(RICH))
-            })
-         })
+         .is_some_and(|get| names_rich(ix, &steps(ix, &get)))
+         || cloned && reads_inline(ix, &body, window)
+   })
+}
+
+/// Whether `run` loads the `RichTextState` type name.
+fn names_rich(ix: &Index<'_>, run: &[Step]) -> bool {
+   run.iter().any(|s| {
+      matches!(s.op, Op::Addr { target, .. }
+      if ix.image.read(target, RICH.len()) == Some(RICH))
+   })
+}
+
+/// Whether `window` branches to a panic naming `RichTextState`, where builds
+/// that inline `Entity::read` look the editor's clone up in place.
+fn reads_inline(ix: &Index<'_>, body: &[Step], window: &[Step]) -> bool {
+   window.iter().any(|s| {
+      let Op::Branch(to) = s.op else { return false };
+      body
+         .iter()
+         .position(|s| s.at == to)
+         .is_some_and(|from| names_rich(ix, &body[from..body.len().min(from + 4)]))
    })
 }
 

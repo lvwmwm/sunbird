@@ -391,10 +391,25 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
       starts
    };
 
-   let mut common = exact_loaders(TOKENS[0]);
-   for token in &TOKENS[1..] {
-      let next = exact_loaders(token);
-      common.retain(|start| next.binary_search(start).is_ok());
+   // Builds that compare a longer run of the token pool at once load the
+   // literal holding each token.
+   let literal_loaders = |needle: &[u8]| -> Vec<usize> {
+      let mut starts = ix.literal(needle).iter().map(|func| func.start).collect::<Vec<_>>();
+      starts.sort_unstable();
+      starts.dedup();
+      starts
+   };
+   let common_to = |loaders: &dyn Fn(&[u8]) -> Vec<usize>| {
+      let mut common = loaders(TOKENS[0]);
+      for token in &TOKENS[1..] {
+         let next = loaders(token);
+         common.retain(|start| next.binary_search(start).is_ok());
+      }
+      common
+   };
+   let mut common = common_to(&exact_loaders);
+   if common.is_empty() {
+      common = common_to(&literal_loaders);
    }
 
    // Count 4-byte `u32` loads across the full function (excluding string

@@ -2,7 +2,11 @@
 //! every binary of its [`Family`], whatever the ISA.
 
 #[cfg(desktop_locators)]
+pub mod abi;
+#[cfg(desktop_locators)]
 pub mod autocomplete;
+#[cfg(desktop_locators)]
+pub mod badge;
 #[cfg(desktop_locators)]
 pub mod call_idle;
 #[cfg(desktop_locators)]
@@ -30,7 +34,13 @@ pub mod favorite_media;
 #[cfg(desktop_locators)]
 pub mod serde_layout;
 #[cfg(desktop_locators)]
+pub mod debug_layout;
+#[cfg(desktop_locators)]
 pub mod folder_icon;
+#[cfg(desktop_locators)]
+pub mod elements;
+#[cfg(desktop_locators)]
+pub mod paint;
 #[cfg(desktop_locators)]
 pub mod forward;
 #[cfg(desktop_locators)]
@@ -318,13 +328,21 @@ pub(crate) fn x86_memory(ix: &Index<'_>, step: &Step) -> Option<(Reg, isize, usi
       Decoder,
       DecoderOptions,
       OpKind,
-      Register,
    };
    let code = ix.image.read(step.at, usize::from(step.len))?;
    let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
+   if insn.op0_kind() != OpKind::Memory {
+      return None;
+   }
+   memory_operand(&insn)
+}
+
+/// `(base, offset, size)` of `insn`'s memory operand when it is a 64-bit
+/// register plus a displacement.
+#[cfg(desktop_locators)]
+pub(crate) fn memory_operand(insn: &iced_x86::Instruction) -> Option<(Reg, isize, usize)> {
    let base = insn.memory_base().full_register();
-   if insn.op0_kind() != OpKind::Memory || insn.memory_index() != Register::None || !base.is_gpr64()
-   {
+   if insn.memory_index() != iced_x86::Register::None || !base.is_gpr64() {
       return None;
    }
    Some((
@@ -525,6 +543,29 @@ const fn redraw_desktop(ix: &Index<'_>) -> bool {
    use phoenix_hook::image::Format;
    matches!(ix.isa, Isa::X86_64 { .. })
       || matches!((ix.isa, ix.image.format), (Isa::Aarch64, Format::MachO))
+}
+
+/// Where element rules run: the targets their locators are checked on.
+#[cfg(desktop_locators)]
+#[must_use]
+pub const fn elements_target(isa: Isa, format: phoenix_hook::image::Format) -> bool {
+   use phoenix_hook::image::Format;
+   matches!(
+      (isa, format),
+      (Isa::Aarch64, Format::MachO)
+         | (Isa::X86_64 { win64: false }, Format::Elf)
+         | (Isa::X86_64 { win64: true }, Format::Pe)
+   )
+}
+
+/// `found` as text where element rules run, and a note elsewhere.
+#[cfg(desktop_locators)]
+fn on_elements_target(ix: &Index<'_>, found: impl FnOnce() -> Found<String>) -> Found<String> {
+   if elements_target(ix.isa, ix.image.format) {
+      found()
+   } else {
+      Ok("unsupported desktop target".to_owned())
+   }
 }
 
 pub const LOCATORS: &[Locator] = &[
@@ -849,23 +890,34 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "mark read",
+      families: DESKTOP,
+      run:      |ix| {
+         if redraw_desktop(ix) {
+            menu::mark_read(ix).map(|found| found.to_string())
+         } else {
+            Ok("unsupported desktop target".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "target context menus",
       families: DESKTOP,
       run:      |ix| {
-         if ix.isa == crate::index::Isa::Aarch64 {
-            Ok("arm64 not supported yet".to_owned())
-         } else {
-            let item = menu::message_context_menu(ix)?.layout.size;
-            // The runtime hooks whichever menus it finds, but a new build
-            // that loses one should still miss here.
-            let menus = menu::target_menus(ix, item)?;
-            for (what, menu) in
-               [("person", &menus.user), ("channel", &menus.channel), ("server", &menus.guild)]
-            {
-               menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
-            }
-            Ok(format!("{menus:x?}"))
+         if menu::linux_arm64(ix) {
+            return Ok("Linux arm64 not supported yet".to_owned());
          }
+         let item = menu::message_context_menu(ix)?.layout.size;
+         // The runtime hooks whichever menus it finds, but a new build
+         // that loses one should still miss here.
+         let menus = menu::target_menus(ix, item)?;
+         for (what, menu) in
+            [("person", &menus.user), ("channel", &menus.channel), ("server", &menus.guild)]
+         {
+            menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
+         }
+         Ok(format!("{menus:x?}"))
       },
    },
    Locator {
@@ -884,12 +936,6 @@ pub const LOCATORS: &[Locator] = &[
       name:     "clickable",
       families: DESKTOP,
       run:      |ix| clickable::clickable(ix).map(|found| format!("{found:x?}")),
-   },
-   #[cfg(desktop_locators)]
-   Locator {
-      name:     "commands",
-      families: DESKTOP,
-      run:      |ix| commands::commands(ix).map(|found| format!("{found:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -925,7 +971,7 @@ pub const LOCATORS: &[Locator] = &[
    Locator {
       name:     "client new",
       families: DESKTOP,
-      run:      |ix| commands::client_new(ix).map(|func| format!("{func:#x}")),
+      run:      |ix| http::client_new(ix).map(|func| format!("{func:#x}")),
    },
    Locator {
       name:     "staff flag",
@@ -1062,17 +1108,9 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
-      name:     "message to_value",
+      name:     "message json",
       families: DESKTOP,
-      // arm64 builds outline the drop glue past recognizing, and serialize
-      // through `message::message_writer` instead.
-      run:      |ix| {
-         if ix.isa == crate::index::Isa::Aarch64 {
-            Ok("arm64 serializes through the writer".to_owned())
-         } else {
-            message::message_json(ix).map(|found| format!("{found:x?}"))
-         }
-      },
+      run:      |ix| message::message_writer(ix).map(|found| format!("{found:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1246,7 +1284,9 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          settings::settings_section(ix)
-            .map(|section| format!("{:#x} (page +{:#x})", section.func, section.page_offset))
+            .map(|section| {
+               format!("{:#x} (page +{:#x}, {:?})", section.func, section.page_offset, section.args)
+            })
       },
    },
    #[cfg(desktop_locators)]
@@ -1402,6 +1442,79 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "element layout",
+      families: DESKTOP,
+      run:      |ix| {
+         on_elements_target(ix, || {
+            let found = elements::element_layout(ix)?;
+            Ok(format!(
+               "div {}, children {}, id +{:#x}, {:x?}, names {:x?}",
+               hookable(ix, found.div_layout)?,
+               hookable(ix, found.children_layout)?,
+               found.element_id,
+               found.id_stack,
+               found.names
+            ))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "element styles",
+      families: DESKTOP,
+      run:      |ix| {
+         on_elements_target(ix, || {
+            let gpui = gpui::gpui(ix)?;
+            let layout = gpui_layout::gpui_layouts(ix, &gpui)?;
+            let svg = svg::svg_builders(ix)?;
+            let img = image::img_builders(ix, &layout.div)?;
+            elements::element_styles(ix, &gpui, &layout, &svg, &img)
+               .map(|found| format!("{found:x?}"))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "element paints",
+      families: DESKTOP,
+      run:      |ix| {
+         on_elements_target(ix, || {
+            let found = paint::paints(ix)?;
+            Ok(format!(
+               "glyph {}, image {}, svg {}, quad {}, {:x?}",
+               hookable(ix, found.glyph)?,
+               hookable(ix, found.image)?,
+               hookable(ix, found.svg)?,
+               hookable(ix, found.quad)?,
+               (found.subject, found.shape)
+            ))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "element nodes",
+      families: DESKTOP,
+      run:      |ix| {
+         on_elements_target(ix, || {
+            let found = elements::node_layout(ix)?;
+            Ok(format!("request {}, {:x?}", hookable(ix, found.request)?, found.style))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "element svg",
+      families: DESKTOP,
+      run:      |ix| {
+         on_elements_target(ix, || {
+            let found = svg::svg_layout(ix, &svg::svg_builders(ix)?)?;
+            Ok(format!("{}, style box +{:#x}", hookable(ix, found.layout)?, found.style_box))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "scene draw",
       families: DESKTOP,
       run:      |ix| {
@@ -1515,8 +1628,8 @@ pub const LOCATORS: &[Locator] = &[
          let found = user_panel::user_panels(ix)?;
          hookable(ix, found.render).map(|render| {
             format!(
-               "render {render}, wrap call {:#x} to {:#x}",
-               found.wrap, found.wrapper
+               "render {render} ({} args, {:?}), wrap call {:#x} to {:#x}",
+               found.args, found.anchor, found.wrap, found.wrapper
             )
          })
       },
@@ -1586,6 +1699,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "unread badge",
+      families: DESKTOP,
+      run:      |ix| badge::unread_badge(ix).map(|patch| format!("{patch:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "relationship counts",
       families: DESKTOP,
       run:      |ix| {
@@ -1606,7 +1725,9 @@ pub const LOCATORS: &[Locator] = &[
          }
          let found = favorite_media::favorite_media(ix)?;
          hookable(ix, found.build)?;
-         hookable(ix, found.video.render)?;
+         if let Some(video) = &found.video {
+            hookable(ix, video.render)?;
+         }
          Ok(format!("{found:x?}"))
       },
    },
@@ -1691,7 +1812,7 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          let layouts = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?;
-         let img = image::img_builders(ix, layouts.div.interactivity_size)?;
+         let img = image::img_builders(ix, &layouts.div)?;
          let found = folder_icon::folder_grid(ix, img.new)?;
          let id = found.check(ix.isa, || Ok(scale_fade::scale_fade(ix)?.layout))?;
          Ok(format!(
@@ -1825,6 +1946,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "ready supplemental text",
+      families: DESKTOP,
+      run:      |ix| {
+         let registry = ix.registry()?;
+         let id = registry
+            .id("READY_SUPPLEMENTAL")
+            .ok_or("the registry has no READY_SUPPLEMENTAL")?;
+         hookable(ix, ready::supplemental_text(ix, registry.entry(id).handler)?)
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "ready source",
       families: DESKTOP,
       run:      |ix| {
@@ -1843,6 +1976,12 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| resolve_font(ix).and_then(|func| hookable(ix, func.start)),
    },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "add fonts",
+      families: DESKTOP,
+      run:      |ix| add_fonts(ix).map(|func| format!("{func:#x}")),
+   },
 ];
 
 /// GPUI's `TextSystem::resolve_font(&self, font: &Font) -> FontId`, the one
@@ -1852,6 +1991,95 @@ pub fn resolve_font<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    ix.literal(b"failed to resolve font")
       .callers()
       .one("resolve_font")
+}
+
+/// GPUI's `TextSystem::add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) ->
+/// anyhow::Result<()>`.
+///
+/// It is called as `(text_system, &mut fonts) -> error or null`, on the
+/// `TextSystem` [`resolve_font`] takes. Discord calls it with each font file
+/// it ships and logs the error. Before any other call it hands
+/// the `Vec` on, by the same pointer, to the first method of the
+/// `Arc<dyn PlatformTextSystem>` the `TextSystem` starts with, `[vtable +
+/// 0x18]`; then it clears its font caches.
+///
+/// The callee owns the `Vec` (`cap, ptr, len`) and frees its buffer. On Linux
+/// 2498 it keeps each `Cow` (`cap` or `1 << 63` when borrowed, `ptr, len`)
+/// behind an `Arc` without copying, so a borrowed file must outlive the
+/// process.
+#[cfg(desktop_locators)]
+pub fn add_fonts(ix: &Index<'_>) -> Found<usize> {
+   let found = ix
+      .literal(b"failed to register a font")
+      .iter()
+      .flat_map(Func::calls)
+      .filter(|&callee| {
+         ix.func(callee)
+            .is_ok_and(|func| hands_on_to_platform(ix, &func))
+      })
+      .collect();
+   crate::only(found, "TextSystem::add_fonts")
+}
+
+/// Whether `func`'s first call goes through `[[this + 8] + 0x18]`, the first
+/// method of the `Arc<dyn _>` at `this`, with its second argument untouched.
+/// x86-64 Linux calls through the slot itself, Windows loads it for its
+/// control flow guard.
+#[cfg(desktop_locators)]
+fn hands_on_to_platform(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   const HEAD: usize = 32;
+   const FIRST_METHOD: isize = 0x18;
+   let (Some(this), Some(fonts)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return false;
+   };
+   let mut head = func.head(HEAD);
+   let Some(call) = head.iter().position(flow::calls) else {
+      return false;
+   };
+   head.truncate(call + 1);
+   let carriers = selectable::holders(ix.isa, &head, this);
+   let slots = |op: Op| -> Vec<(Reg, Reg, isize)> {
+      match op {
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } => vec![(reg, base, offset)],
+         Op::LoadPair {
+            regs: [low, high],
+            base,
+            offset,
+            size: 8,
+         } => vec![(low, base, offset), (high, base, offset + 8)],
+         _ => Vec::new(),
+      }
+   };
+   let vtables = head
+      .iter()
+      .zip(carriers)
+      .flat_map(|(step, set)| {
+         slots(step.op)
+            .into_iter()
+            .filter(move |&(_, base, offset)| offset == 8 && set & 1 << base != 0)
+            .map(|(reg, ..)| reg)
+      })
+      .collect::<Vec<_>>();
+   let method = head.iter().any(|step| {
+      let slot = match step.native {
+         Native::X86(_) if flow::calls(step) => {
+            x86_memory(ix, step)
+               .and_then(|(base, offset, _)| (offset == FIRST_METHOD).then_some(base))
+         },
+         _ => {
+            slots(step.op)
+               .into_iter()
+               .find_map(|(_, base, offset)| (offset == FIRST_METHOD).then_some(base))
+         },
+      };
+      slot.is_some_and(|base| vtables.contains(&base))
+   });
+   method && head[..call].iter().all(|step| step.writes & 1 << fonts == 0)
 }
 
 /// GPUI's Windows restart script.
@@ -2765,13 +2993,52 @@ pub fn entry_moved(image: &Image<'_>, func: usize) -> Found<usize> {
 pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    let mut highest = None::<usize>;
    crate::index::flow::walk(ix.isa, &framed_steps(func), |_, step, vals| {
-      if let Op::Load { base, offset, .. } = step.op
-         && let crate::index::flow::Val::Stack(at) = vals[usize::from(base)]
-      {
-         highest = highest.max(stack_arg(ix, at + offset));
+      let (base, first, last) = match step.op {
+         Op::Load { base, offset, .. } | Op::VecLoad { base, offset, .. } => (base, offset, offset),
+         Op::LoadPair { base, offset, size, .. } | Op::VecLoadPair { base, offset, size, .. } => {
+            (base, offset, offset + isize::from(size))
+         },
+         _ => return,
+      };
+      if let crate::index::flow::Val::Stack(at) = vals[usize::from(base)] {
+         highest = highest.max(stack_arg(ix, at + first)).max(stack_arg(ix, at + last));
       }
    });
    highest.map(|arg| arg + 1)
+}
+
+/// Whether a hook that passes eight arguments on, as the element rule hooks
+/// do, hands `func` all of its own: none read past the eighth integer one,
+/// which arm64 and System V pass on the stack, or the eighth of any kind on
+/// Win64, which gives every argument the next place. An x86 float on the
+/// stack is read by an SSE instruction, which [`stack_arity`] leaves out.
+#[cfg(desktop_locators)]
+pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>) -> Found<()> {
+   const PASSED: usize = 8;
+   let mut floats = None::<usize>;
+   if matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      crate::index::flow::walk(ix.isa, &framed_steps(func), |_, step, vals| {
+         let Some(code) = ix.image.read(step.at, usize::from(step.len)) else {
+            return;
+         };
+         let insn = iced_x86::Decoder::new(64, code, iced_x86::DecoderOptions::NONE).decode();
+         if step.op == Op::Other
+            && (0..insn.op_count()).any(|op| insn.op_kind(op) == iced_x86::OpKind::Memory)
+            && let Some((base, offset, _)) = memory_operand(&insn)
+            && let Val::Stack(at) = vals[usize::from(base)]
+         {
+            floats = floats.max(stack_arg(ix, at + offset).map(|arg| arg + 1));
+         }
+      });
+   }
+   match stack_arity(ix, func).max(floats) {
+      Some(arity) if arity > PASSED => {
+         Err(format!(
+            "{func:?} takes {arity} arguments, more than a hook passes on"
+         ))
+      },
+      _ => Ok(()),
+   }
 }
 
 /// `func`'s steps with every move of `sp` in `writeback`, as
@@ -2872,6 +3139,34 @@ pub(crate) fn one_decoded<C, T>(
    }
 }
 
+/// Whether `func` keeps argument `arg` among its first `head` instructions,
+/// moved to another register or stored in its frame, or, past the argument
+/// registers, reads it anywhere from where the caller put it, which nothing
+/// overwrites.
+#[cfg(desktop_locators)]
+pub(crate) fn kept(ix: &Index<'_>, func: &Func<'_>, arg: usize, head: usize) -> bool {
+   let reg = ix.isa.arg(arg);
+   let steps = if reg.is_some() { func.head(head) } else { framed_steps(func) };
+   steps.iter().zip(regs_of(ix, &steps)).any(|(step, regs)| {
+      let framed = |base: Reg| base == ix.isa.sp() || matches!(regs[usize::from(base)], Val::Stack(_));
+      match (step.op, reg) {
+         (Op::Move { src, .. }, Some(reg)) => src == reg,
+         (
+            Op::Store {
+               value: crate::index::Value::Reg(value),
+               base,
+               ..
+            },
+            Some(reg),
+         ) => value == reg && framed(base),
+         (Op::Load { base, offset, .. }, None) => {
+            matches!(regs[usize::from(base)], Val::Stack(at) if stack_arg(ix, at + offset) == Some(arg))
+         },
+         _ => false,
+      }
+   })
+}
+
 /// The top `(count, value)` if it beats the runner-up `margin` times over.
 #[cfg(desktop_locators)]
 pub(crate) fn clear_winner(
@@ -2900,7 +3195,22 @@ pub(crate) fn clear_winner(
 mod tests {
    use iced_x86::Register;
 
-   use super::Frame;
+   use super::{
+      Frame,
+      passes_on,
+   };
+   use crate::index::test_image::{
+      BASE,
+      arm64,
+   };
+
+   #[test]
+   fn a_hook_refuses_a_pair_of_arguments_past_the_eighth() {
+      // ldp x8, x9, [sp]; ret
+      arm64(&[0xA940_27E8, 0xD65F_03C0], |ix| {
+         assert!(passes_on(ix, &ix.func(BASE).unwrap()).is_err());
+      });
+   }
 
    #[test]
    fn islands_hand_over_the_frame() {

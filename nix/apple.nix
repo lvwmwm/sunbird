@@ -86,9 +86,12 @@ let
     '';
   };
 
+  members = import ./members.nix { inherit lib; };
   check =
     {
       name,
+      roots ? [ "phoenix-loader" ],
+      os,
       profile,
       cargoExtraArgs,
       buildPhaseCargoCommand,
@@ -115,12 +118,13 @@ let
     in
     craneLib.mkCargoDerivation (
       args
+      # Clippy's dependency builds don't match `cargo check`'s, so the cached deps come from it.
+      // members.cached craneLib (args // { cargoCheckCommand = "cargoWithProfile clippy"; }) {
+        inherit roots os;
+        config = false;
+      }
       // {
         pname = "phoenix-${name}";
-        # Clippy's dependency builds don't match `cargo check`'s, so the cached deps come from it.
-        cargoArtifacts = craneLib.buildDepsOnly (
-          args // { cargoCheckCommand = "cargoWithProfile clippy"; }
-        );
         preConfigure =
           args.preConfigure
           + lib.concatStrings (lib.mapAttrsToList (name: value: "export ${name}=${value}\n") stamp);
@@ -136,8 +140,54 @@ let
             + lib.optionalString sign "codesign --force --sign - $out/lib/${baseNameOf loader}";
       }
     );
+
+  loaderTargets = {
+    ios = {
+      os = "ios";
+      triple = "aarch64-apple-ios";
+      env.IPHONEOS_DEPLOYMENT_TARGET = "16.0";
+    };
+    simulator = {
+      os = "ios";
+      triple = "aarch64-apple-ios-sim";
+      env.IPHONEOS_DEPLOYMENT_TARGET = "18.0";
+    };
+    macos-arm64 = macos "aarch64";
+    macos-x86_64 = macos "x86_64";
+  };
+  macos = arch: {
+    os = "macos";
+    triple = "${arch}-apple-darwin";
+    env.MACOSX_DEPLOYMENT_TARGET = "13.0";
+  };
 in
 {
   inherit check;
-  macosCrates = "-p phoenix-hook -p phoenix-sigs -p phoenix-runtime -p phoenix-runtime-desktop -p phoenix-ui-desktop -p phoenix-loader";
+  loader =
+    target:
+    {
+      name,
+      profile ? "release",
+      clippy ? false,
+      stamp ? { },
+      sign ? false,
+    }:
+    let
+      inherit (loaderTargets.${target}) os triple env;
+    in
+    check {
+      inherit
+        name
+        profile
+        os
+        env
+        stamp
+        sign
+        ;
+      cargoExtraArgs = "--locked --target ${triple} -p phoenix-loader";
+      loader = "${triple}/${profile}/libphoenix.dylib";
+      buildPhaseCargoCommand =
+        lib.optionalString clippy "cargoWithProfile clippy $cargoExtraArgs\n"
+        + "cargoWithProfile build $cargoExtraArgs";
+    };
 }

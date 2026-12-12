@@ -89,6 +89,29 @@ type RenderFn = unsafe extern "C" fn(
    cx: *mut c_void,
 ) -> *mut RawAnyElement;
 
+/// `host::section` inlined into its profiler span's closure, the shape
+/// [`locate::SectionArgs::Packed`] names.
+type PackedRenderFn = unsafe extern "C" fn(
+   sret: *mut RawAnyElement,
+   span: u32,
+   args: *const PackedArgs,
+) -> *mut RawAnyElement;
+
+#[repr(C)]
+struct PackedArgs {
+   host_state:  *mut c_void,
+   host_data:   *mut c_void,
+   host_vtable: *const c_void,
+   window:      *mut c_void,
+   cx:          *mut c_void,
+}
+
+#[derive(Clone, Copy)]
+enum OrigSection {
+   Direct(RenderFn),
+   Packed(PackedRenderFn),
+}
+
 /// The settings sidebar render takes no host vtable, so `window` is the fourth
 /// slot and `cx` is the fifth.
 type SidebarFn = unsafe extern "C" fn(
@@ -259,7 +282,7 @@ enum Mode {
 static MODE: OnceLock<Mode> = OnceLock::new();
 /// Whether the Sunbird entry was clicked since the last page change.
 static OPEN: AtomicBool = AtomicBool::new(false);
-static ORIG_SECTION: OnceLock<RenderFn> = OnceLock::new();
+static ORIG_SECTION: OnceLock<OrigSection> = OnceLock::new();
 static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
 static ORIG_SIDEBAR: OnceLock<SidebarFn> = OnceLock::new();
 static ORIG_SELECTED: OnceLock<SelectedFn> = OnceLock::new();
@@ -394,16 +417,31 @@ fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<
 
 /// Hooks `host::section` and returns the active page's offset in its state.
 fn hook_section(image: &Image<'static>, section: Found<locate::Section>) -> Option<usize> {
+   const FAILED: &str = "desktop settings: section hook failed";
    let section = found(section)?;
-   // SAFETY: runs from `prepare` before Discord's threads; `section_detour`
-   // matches `host::section`'s 6-argument sret ABI.
+   // SAFETY: runs from `prepare` before Discord's threads, and each detour
+   // matches the ABI the locator read off the render.
    let orig = unsafe {
-      crate::hook_sret::<RenderFn>(
-         image,
-         section.func,
-         section_detour as *const () as usize,
-         "desktop settings: section hook failed",
-      )
+      match section.args {
+         locate::SectionArgs::Direct => {
+            crate::hook_sret::<RenderFn>(
+               image,
+               section.func,
+               section_detour as *const () as usize,
+               FAILED,
+            )
+            .map(OrigSection::Direct)
+         },
+         locate::SectionArgs::Packed => {
+            crate::hook_sret::<PackedRenderFn>(
+               image,
+               section.func,
+               packed_section_detour as *const () as usize,
+               FAILED,
+            )
+            .map(OrigSection::Packed)
+         },
+      }
    }?;
    let _ = ORIG_SECTION.set(orig);
    PAGE_OFFSET.store(section.page_offset, Ordering::Release);
@@ -1075,6 +1113,54 @@ unsafe extern "C" fn section_detour(
    window: *mut c_void,
    cx: *mut c_void,
 ) -> *mut RawAnyElement {
+   // SAFETY: Discord's arguments for this render call.
+   if unsafe { render_section(sret, host_state, window, cx) } {
+      return sret;
+   }
+   let Some(OrigSection::Direct(orig)) = ORIG_SECTION.get().copied() else {
+      return sret;
+   };
+   // SAFETY: forwards all arguments verbatim to the original `host::section`.
+   unsafe { orig(sret, host_state, host_data, host_vtable, window, cx) }
+}
+
+unsafe extern "C" fn packed_section_detour(
+   sret: *mut RawAnyElement,
+   span: u32,
+   args: *const PackedArgs,
+) -> *mut RawAnyElement {
+   if !args.is_null() {
+      // SAFETY: `args` points at the closure's live captures for this call.
+      let PackedArgs {
+         host_state,
+         window,
+         cx,
+         ..
+      } = unsafe { &*args };
+      // SAFETY: Discord's arguments for this render call.
+      if unsafe { render_section(sret, *host_state, *window, *cx) } {
+         return sret;
+      }
+   }
+   let Some(OrigSection::Packed(orig)) = ORIG_SECTION.get().copied() else {
+      return sret;
+   };
+   // SAFETY: forwards all arguments verbatim to the original closure.
+   unsafe { orig(sret, span, args) }
+}
+
+/// Draws Sunbird's page into `sret` when it is the one shown, telling whether
+/// it did.
+///
+/// # Safety
+///
+/// The arguments are a live `host::section` call's on the UI thread.
+unsafe fn render_section(
+   sret: *mut RawAnyElement,
+   host_state: *mut c_void,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> bool {
    let app = if cx.is_null() {
       ptr::null_mut()
    } else {
@@ -1102,16 +1188,9 @@ unsafe extern "C" fn section_detour(
          None => false,
       };
       if show {
-         let rendered = std::panic::catch_unwind(|| gpui::render_sunbird_page(sret, window, app))
+         return std::panic::catch_unwind(|| gpui::render_sunbird_page(sret, window, app))
             .unwrap_or(false);
-         if rendered {
-            return sret;
-         }
       }
    }
-   let Some(orig) = ORIG_SECTION.get().copied() else {
-      return sret;
-   };
-   // SAFETY: forwards all arguments verbatim to the original `host::section`.
-   unsafe { orig(sret, host_state, host_data, host_vtable, window, cx) }
+   false
 }

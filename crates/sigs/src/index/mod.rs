@@ -650,6 +650,10 @@ impl<'img> Index<'img> {
       self.range(&self.tables().addrs, targets).collect()
    }
 
+   pub fn all_loads(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+      self.range(&self.tables().addrs, 0..usize::MAX)
+   }
+
    /// Every call and every tail jump out of a function, `(site, target)`,
    /// sorted by target.
    pub fn all_calls(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -987,15 +991,17 @@ impl<'ix> Func<'ix> {
       self
          .steps()
          .iter()
-         .filter_map(|step| {
-            let callee = match step.op {
-               Op::Call(target) => self.through_outlined(target),
-               Op::Jump(target) if !(self.start..self.end).contains(&target) => Some(target),
-               _ => None,
-            }?;
-            Some((step.at, callee))
-         })
+         .filter_map(|step| self.callee(step).map(|target| (step.at, target)))
          .collect()
+   }
+
+   #[must_use]
+   pub fn callee(&self, step: &Step) -> Option<usize> {
+      match step.op {
+         Op::Call(target) => self.through_outlined(target),
+         Op::Jump(target) if !(self.start..self.end).contains(&target) => Some(target),
+         _ => None,
+      }
    }
 
    pub(crate) fn through_outlined(&self, target: usize) -> Option<usize> {
@@ -1201,6 +1207,59 @@ fn borrows_frame(steps: &[Step]) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) mod test_image {
+   use std::borrow::Cow;
+
+   use phoenix_hook::image::{
+      Format,
+      FunctionStarts,
+      Image,
+      Segment,
+   };
+
+   use super::{
+      Index,
+      Isa,
+   };
+
+   pub const BASE: usize = 0x1000;
+
+   /// An image of one code segment holding `bytes` at [`BASE`].
+   pub fn image(format: Format, bytes: Vec<u8>) -> Image<'static> {
+      Image {
+         path: "test".to_owned(),
+         format,
+         build_id: None,
+         segments: vec![Segment {
+            addr:       BASE,
+            bytes:      Cow::Owned(bytes),
+            executable: true,
+            writable:   false,
+         }],
+         eh_frame_hdr: None,
+         arm_exidx: None,
+         pdata: None,
+         pointer_width: 8,
+         function_starts: None,
+         data_hits: phoenix_hook::image::DataHits::default(),
+      }
+   }
+
+   /// `read` over one arm64 function of `words` with the index it is in.
+   pub fn arm64<T>(words: &[u32], read: impl Fn(&Index<'_>) -> T) -> T {
+      let mut code = words
+         .iter()
+         .flat_map(|word| word.to_le_bytes())
+         .collect::<Vec<_>>();
+      // The list of function starts: one, a byte past `BASE - 1`.
+      code.push(1);
+      let mut image = image(Format::MachO, code);
+      image.function_starts = Some(FunctionStarts::new(BASE + 4 * words.len(), 1, BASE - 1));
+      read(&Index::new(&image, Isa::Aarch64))
+   }
+}
+
+#[cfg(test)]
 mod share_tests {
    use std::borrow::Cow;
 
@@ -1214,38 +1273,21 @@ mod share_tests {
 
    /// A code segment and a data segment holding one `&str` to "hello".
    fn image() -> Image<'static> {
-      const BASE: usize = 0x1000;
-      const TEXT: usize = BASE + 0x100;
+      const TEXT: usize = test_image::BASE + 0x100;
       let mut data = Vec::new();
       data.extend_from_slice(&TEXT.to_le_bytes());
       data.extend_from_slice(&5usize.to_le_bytes());
       let mut text = vec![0xC3u8; 0x100];
       text.extend_from_slice(b"hello");
-      Image {
-         path:            "test".to_owned(),
-         format:          Format::Elf,
-         build_id:        None,
-         segments:        vec![
-            Segment {
-               addr:       BASE,
-               bytes:      Cow::Owned(text),
-               executable: true,
-               writable:   false,
-            },
-            Segment {
-               addr:       0x4000,
-               bytes:      Cow::Owned(data),
-               executable: false,
-               writable:   false,
-            },
-         ],
-         eh_frame_hdr:    None,
-         arm_exidx:       None,
-         pdata:           None,
-         pointer_width:   size_of::<usize>(),
-         function_starts: None,
-         data_hits:       phoenix_hook::image::DataHits::default(),
-      }
+      let mut image = test_image::image(Format::Elf, text);
+      image.pointer_width = size_of::<usize>();
+      image.segments.push(Segment {
+         addr:       0x4000,
+         bytes:      Cow::Owned(data),
+         executable: false,
+         writable:   false,
+      });
+      image
    }
 
    #[test]

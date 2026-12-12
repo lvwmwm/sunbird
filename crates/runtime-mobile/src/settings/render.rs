@@ -214,6 +214,7 @@ impl Settings {
          .collect()
    }
 
+   #[expect(clippy::too_many_lines, reason = "one arm per job")]
    pub fn run(&mut self, job: Job) -> Vec<Op> {
       match job {
          Job::Draft(field, draft) => {
@@ -304,7 +305,8 @@ impl Settings {
             | Press::ToggleStaff
             | Press::ToggleRemoteShell
             | Press::ToggleChannel
-            | Press::ToggleTheme(_)),
+            | Press::ToggleTheme(_)
+            | Press::ToggleHideInstalled),
          ) => self.rerender_all(Some(press)),
          Job::Press(Press::Back) => self.close_top(),
          Job::Press(Press::Uninstall(_) | Press::DeleteTheme(_)) => {
@@ -357,6 +359,7 @@ impl Settings {
                   &self.installing,
                   query,
                   self.catalog_filter,
+                  self.hide_installed,
                ),
             )
          },

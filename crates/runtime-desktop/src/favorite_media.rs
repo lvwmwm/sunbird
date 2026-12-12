@@ -41,6 +41,7 @@ use phoenix_sigs::locate::favorite_media::{
    POSTER_ELEMENT_CAP,
    PosterStar,
    VIDEO_DIV_CAP,
+   VideoContext,
 };
 
 use crate::gpui::{
@@ -221,7 +222,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 }
 
 fn install_video(image: &Image<'static>, found: &FavoriteMedia) {
-   let video = &found.video;
+   let Some(video) = &found.video else {
+      log::warn!("favorite video: not located on this build, inline players get no star");
+      return;
+   };
    // SAFETY: the locator ties this site to the player branch's `into_any` on
    // the render's return slot, `(out, root)`.
    let Some(orig) = (unsafe {
@@ -341,8 +345,15 @@ impl<'a> Favorite<'a> {
    /// selector, which only reads and copies them.
    fn borrowed(&self, layout: &GifLayout) -> Scratch<GIF_CAP> {
       let mut out = Scratch::zeroed();
-      for (at, string) in [(layout.url, &self.key), (layout.src, &self.src)] {
-         out.put(at, [string.len(), string.as_ptr() as usize, string.len()]);
+      let strings = [
+         (Some(layout.url), &self.key),
+         (Some(layout.src), &self.src),
+         (layout.gif_src, &self.src),
+      ];
+      for (at, string) in strings {
+         if let Some(at) = at {
+            out.put(at, [string.len(), string.as_ptr() as usize, string.len()]);
+         }
       }
       out.put(layout.width, self.width);
       out.put(layout.height, self.height);
@@ -363,6 +374,9 @@ impl<'a> Favorite<'a> {
          at.write_bytes(0, layout.size);
          clone(at.add(layout.url), self.key.as_ptr(), self.key.len());
          clone(at.add(layout.src), self.src.as_ptr(), self.src.len());
+         if let Some(gif_src) = layout.gif_src {
+            clone(at.add(gif_src), self.src.as_ptr(), self.src.len());
+         }
          at.add(layout.width)
             .cast::<u32>()
             .write_unaligned(self.width);
@@ -750,11 +764,21 @@ extern "C" fn finish(out: *mut u8, root: *mut u8) -> *mut u8 {
 }
 
 unsafe fn add_video_star(root: *mut u8, component: *const u8, app: usize, found: &FavoriteMedia) {
-   let video = &found.video;
+   let Some(video) = &found.video else {
+      return;
+   };
    // SAFETY: the locator read these offsets from the render's own accessory
    // call on the same component, whose context starts with its tag.
    let (context, favorite, id) = unsafe {
-      let context = component.add(video.context);
+      let context = match video.context {
+         VideoContext::Field(at) => component.add(at),
+         VideoContext::Shared(at) => {
+            let value = component.add(at).cast::<*const u8>().read_unaligned();
+            let vtable = component.add(at + 8).cast::<*const usize>().read_unaligned();
+            // An `Rc` value follows its two counts, padded to its alignment.
+            value.add(((vtable.add(2).read_unaligned() - 1) & !15) + 16)
+         },
+      };
       if context.cast::<u32>().read_unaligned() == video.no_accessory {
          return;
       }
@@ -831,8 +855,9 @@ impl Star {
       if item.is_null() || media.context.is_null() {
          return None;
       }
+      let video = found.video.as_ref()?;
       // SAFETY: the context starts with the tag the locator read.
-      if unsafe { media.context.cast::<u32>().read_unaligned() } == found.video.no_accessory {
+      if unsafe { media.context.cast::<u32>().read_unaligned() } == video.no_accessory {
          return None;
       }
       // SAFETY: a live MediaItem with the fields the locator validated.
@@ -993,12 +1018,13 @@ mod tests {
    #[test]
    fn borrowed_metadata_reads_back() {
       let layout = GifLayout {
-         url:    0,
-         src:    24,
-         width:  48,
-         height: 52,
-         video:  56,
-         size:   64,
+         url:     0,
+         src:     24,
+         gif_src: None,
+         width:   48,
+         height:  52,
+         video:   56,
+         size:    64,
       };
       let src = b"https://media.discordapp.net/attachments/1/2/a.png";
       let favorite = Favorite::of_src(src, 640, 480, true);

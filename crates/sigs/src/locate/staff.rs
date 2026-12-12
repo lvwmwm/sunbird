@@ -226,6 +226,205 @@ impl fmt::Display for Staff {
    }
 }
 
+/// Below this are the common struct headers many functions read. The staff
+/// override has sat at 0x23d0, 0x3b50 and 0x3210 across 359201 through 359211,
+/// well past them.
+const DEEP: isize = 0x800;
+
+/// The eligibility `Option` a staff reader tests sits this far below
+/// `flag_override`: 359206 reads 0x3ac0 then 0x3b50, 359211 0x3180 then 0x3210.
+/// Requiring the sibling tells the override from the field beside it, which as
+/// many functions read.
+const ELIGIBILITY: isize = 0x90;
+
+/// The deep `flag_override` tags a function reads off the store (its first
+/// argument): a 4-byte `(tag, tag + 8)` pair with the eligibility `Option` a
+/// word or two wider at `tag - 0x90`. The reader computes
+/// `(user.flags | flag_override) & 1`, both fields off the store the reducer
+/// holds locked, so the store pointer is the argument itself with no guard to
+/// follow.
+fn store_pairs(ix: &Index<'_>, func: &Func<'_>) -> Vec<isize> {
+   let Some(arg0) = ix.isa.arg(0) else {
+      return Vec::new();
+   };
+   let saved = |reg: usize| {
+      match ix.isa {
+         Isa::Thumb2 => (4..=11).contains(&reg),
+         Isa::Aarch64 => (19..=28).contains(&reg),
+         #[cfg(desktop_locators)]
+         Isa::X86_64 { .. } => false,
+      }
+   };
+   let steps = func.steps();
+   let mut store = [false; 32];
+   let mut bias = [0isize; 32];
+   store[usize::from(arg0)] = true;
+   let mut words = Vec::new();
+   let mut any = Vec::new();
+   flow::walk(ix.isa, &steps, |_, step, _| {
+      match step.op {
+         Op::Move { dst, src } => {
+            store[usize::from(dst)] = store[usize::from(src)];
+            bias[usize::from(dst)] = bias[usize::from(src)];
+         },
+         Op::Offset { reg, base, offset } => {
+            let base = usize::from(base);
+            store[usize::from(reg)] = store[base];
+            bias[usize::from(reg)] = bias[base] + offset;
+         },
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size,
+         }
+         | Op::LoadPair {
+            regs: [reg, _],
+            base,
+            offset,
+            size,
+         } => {
+            if store[usize::from(base)] {
+               let at = bias[usize::from(base)] + offset;
+               any.push(at);
+               if size == 4 {
+                  words.push(at);
+               }
+            }
+            store[usize::from(reg)] = false;
+            bias[usize::from(reg)] = 0;
+         },
+         Op::Call(_) => {
+            for reg in 0..32 {
+               if !saved(reg) {
+                  store[reg] = false;
+                  bias[reg] = 0;
+               }
+            }
+         },
+         _ => {},
+      }
+   });
+   words.sort_unstable();
+   words.dedup();
+   words
+      .iter()
+      .copied()
+      .filter(|tag| {
+         (DEEP..0x8000).contains(tag)
+            && words.contains(&(tag + 8))
+            && any.contains(&(tag - ELIGIBILITY))
+      })
+      .collect()
+}
+
+/// `flag_override` for builds whose readers no longer panic at a site in
+/// experiments.rs, so [`staff`]'s source anchor finds none of them (359211 and
+/// later inline the small readers into callers that panic elsewhere): the deep
+/// `Option<u32>` the most functions read off the store.
+fn by_votes(ix: &Index<'_>) -> Found<isize> {
+   let mut votes = BTreeMap::<isize, usize>::new();
+   for func in ix.heads(1, |_| true).iter() {
+      for tag in store_pairs(ix, func) {
+         *votes.entry(tag).or_default() += 1;
+      }
+   }
+   let mut ranked = votes.into_iter().collect::<Vec<(isize, usize)>>();
+   ranked.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+   match ranked[..] {
+      [(_, count), (_, next), ..] if count == next => {
+         Err(format!("staff override vote ties at {count} readers"))
+      },
+      [(tag, _), ..] => Ok(tag),
+      [] => Err("no deep Option field read off the store".to_owned()),
+   }
+}
+
+/// The armeabi-v7a hook point and `flag_override` for builds the source anchor
+/// misses, found together: the outlined `is_staff(&Store, force)`. It branches
+/// on `force`, then double-derefs the store to a byte eligibility flag, then
+/// reads the override at a register-held offset and returns `& 1` of it without
+/// writing the store. The sibling functions that patch the override write it,
+/// so the reader without a store write is the hook point. The returned offset
+/// is the override the check reads off the store, which armeabi-v7a only hooks
+/// and never writes, so it need not match what the guard readers reported.
+fn by_check(ix: &Index<'_>) -> Found<(usize, isize)> {
+   let Some(force) = ix.isa.arg(1) else {
+      return Err("no force argument register".to_owned());
+   };
+   let Some(arg0) = ix.isa.arg(0) else {
+      return Err("no first argument register".to_owned());
+   };
+   let sp = ix.isa.sp();
+   let tests_force = |steps: &[Step]| {
+      steps
+         .iter()
+         .find(|step| matches!(step.op, Op::Branch(_)))
+         .is_some_and(|step| {
+            matches!(step.native, Native::Thumb(hw) if hw & 0xF500 == 0xB100 && (hw & 7) as Reg == force)
+         })
+   };
+   let examine = |func: &Func<'_>| -> Option<isize> {
+      let steps = func.steps();
+      let branch = steps
+         .iter()
+         .position(|step| matches!(step.op, Op::Branch(_)))?;
+      let after = steps.get(branch + 1..)?;
+      let saves = after
+         .iter()
+         .take(4)
+         .any(|step| matches!(step.op, Op::Move { src, .. } if src == arg0));
+      let deref = after
+         .iter()
+         .take(5)
+         .any(|step| matches!(step.op, Op::Load { base, offset: 0, .. } if base == arg0));
+      let byte = after
+         .iter()
+         .take(7)
+         .any(|step| matches!(step.op, Op::Load { size: 1, .. }));
+      if !(saves && deref && byte) {
+         return None;
+      }
+      let mut override_at = None;
+      let mut writes = false;
+      flow::walk(ix.isa, &steps, |_, step, regs| {
+         match step.op {
+            Op::LoadIndexed {
+               index,
+               offset,
+               size: 4,
+               ..
+            } => {
+               if let Val::Imm(idx) = regs[usize::from(index)]
+                  && let Ok(idx) = isize::try_from(idx)
+               {
+                  let at = offset + idx;
+                  if (DEEP..0x8000).contains(&at) {
+                     override_at.get_or_insert(at);
+                  }
+               }
+            },
+            Op::StorePair { .. } => writes = true,
+            Op::Store { base, .. } if base != sp => writes = true,
+            _ => {},
+         }
+      });
+      override_at.filter(|_| !writes)
+   };
+   let mut hits = ix
+      .heads(14, tests_force)
+      .iter()
+      .filter_map(|func| examine(func).map(|tag| (func.start, tag)))
+      .collect::<Vec<(usize, isize)>>();
+   hits.sort_unstable();
+   hits.dedup();
+   match hits[..] {
+      [one] => Ok(one),
+      [] => Err("no is_staff check reads the override off its store".to_owned()),
+      _ => Err(format!("{} is_staff candidates match", hits.len())),
+   }
+}
+
 /// The pair the most experiments.rs readers take through a guard, one vote per
 /// reader.
 pub fn staff(ix: &Index<'_>) -> Found<Staff> {
@@ -240,7 +439,25 @@ pub fn staff(ix: &Index<'_>) -> Found<Staff> {
    let mut ranked = votes.into_iter().collect::<Vec<(isize, Vec<Func<'_>>)>>();
    ranked.sort_by_key(|(_, readers)| std::cmp::Reverse(readers.len()));
    let [(tag, readers), rest @ ..] = &ranked[..] else {
-      return Err("no experiments.rs reader takes a field pair through a guard".to_owned());
+      let (offset, check) = match ix.isa {
+         Isa::Aarch64 => (by_votes(ix)?, None),
+         Isa::Thumb2 => {
+            let (start, offset) = by_check(ix)?;
+            (offset, Some(start))
+         },
+         #[cfg(desktop_locators)]
+         Isa::X86_64 { .. } => {
+            return Err("no experiments.rs reader takes a field pair through a guard".to_owned());
+         },
+      };
+      let tag = usize::try_from(offset).map_err(|_| "negative staff offset")?;
+      return Ok(Staff {
+         field: StaffField {
+            tag,
+            value: tag + 8,
+         },
+         check,
+      });
    };
    if let Some((other, _)) = rest.first().filter(|(_, next)| next.len() == readers.len()) {
       return Err(format!(

@@ -32,6 +32,13 @@ use crate::{
    },
    layout,
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       clear_winner,
       selectable::holders,
       x86_memory,
@@ -58,6 +65,29 @@ pub struct TextFields {
    pub text_area_new:       usize,
    pub text_area_into_any:  usize,
    pub layout:              FieldLayout,
+}
+
+impl TextFields {
+   /// `self`, once each function the runtime calls still takes what it
+   /// passes.
+   fn checked(self, ix: &Index<'_>) -> Found<Self> {
+      let set_value = match self.set_value_arg {
+         ValueArg::Borrowed => Abi::plain(&[Ptr, Ptr, Ptr, Ptr]),
+         ValueArg::Windowless => Abi::plain(&[Ptr, Ptr, Ptr]),
+         ValueArg::Promoted => Abi::plain(&[Ptr, Ptr, Scalar, Ptr, Ptr]),
+      };
+      Abi::sret(&[Ptr, Ptr]).check(ix, "cx.new(single line)", self.cx_new_single)?;
+      Abi::sret(&[Ptr, Ptr]).check(ix, "cx.new(multiline)", self.cx_new_multiline)?;
+      Abi::plain(&[Ptr, Scalar, Scalar]).check(ix, "EntityMap::get", self.entity_map_get)?;
+      Abi::sret(&[Ptr]).check(ix, "Entity::downgrade", self.entity_downgrade)?;
+      Abi::sret(&[Ptr, Ptr]).check(ix, "text get", self.text_get)?;
+      set_value.check(ix, "FieldState::set_value", self.set_value)?;
+      Abi::sret(&[Ptr]).check(ix, "TextInput::new", self.text_input_new)?;
+      Abi::sret(&[Ptr]).check(ix, "TextInput::into_any", self.text_input_into_any)?;
+      Abi::sret(&[Ptr]).check(ix, "TextArea::new", self.text_area_new)?;
+      Abi::sret(&[Ptr]).check(ix, "TextArea::into_any", self.text_area_into_any)?;
+      Ok(self)
+   }
 }
 
 /// How `FieldState::set_value` takes the `&String` it sets.
@@ -136,7 +166,10 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
       .collect::<Vec<Func<'_>>>();
    rich.sort_unstable_by_key(|func| func.start);
    rich.dedup_by_key(|func| func.start);
-   let text_get = pick_text_get(ix, &rich)?;
+   let text_get = pick_text_get(ix, &rich, |text_get| {
+      entity_map_call(ix, text_get)
+         .is_some_and(|(_, get)| pick_set_value(ix, &rich, text_get, get).is_ok())
+   })?;
    let (app_entities, entity_map_get) =
       entity_map_call(ix, text_get).ok_or("App entity map offset not found in text_get")?;
    let set_value = pick_set_value(ix, &rich, text_get, entity_map_get)?;
@@ -195,7 +228,7 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
       .filter(|&rows| zeroed.contains(&(rows + 2)) && rows + 4 <= text_area_size)
       .collect::<Vec<_>>();
 
-   Ok(TextFields {
+   TextFields {
       cx_new_single: single.func,
       cx_new_multiline: multi.func,
       entity_map_get,
@@ -221,7 +254,8 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
          app_entities,
          weak_ptr: single.weak_ptr,
       },
-   })
+   }
+   .checked(ix)
 }
 
 /// `FieldState::new(out, a, b)` and `new_multiline`, thunks forwarding to
@@ -534,8 +568,14 @@ fn weak_offset(ix: &Index<'_>, entity_downgrade: usize) -> Option<usize> {
 }
 
 /// The member of `rich` that at least three, and twice as many as the
-/// runner-up, other members call, among those opening like `text_get`.
-fn pick_text_get(ix: &Index<'_>, rich: &[Func<'_>]) -> Found<usize> {
+/// runner-up, other members call, among those opening like `text_get`. From
+/// build 101557 a getter of another state comes close, so without a clear
+/// winner it is the one candidate `set_value` calls as it reads the old text.
+fn pick_text_get(
+   ix: &Index<'_>,
+   rich: &[Func<'_>],
+   read_by_set_value: impl Fn(usize) -> bool,
+) -> Found<usize> {
    let members = rich
       .iter()
       .map(|func| func.start)
@@ -556,8 +596,16 @@ fn pick_text_get(ix: &Index<'_>, rich: &[Func<'_>]) -> Found<usize> {
    let ranked = caller_counts
       .into_iter()
       .filter(|&(_, count)| count >= 3)
-      .map(|(func, count)| (count, func));
-   clear_winner("FieldState text_get", ranked, 2)
+      .map(|(func, count)| (count, func))
+      .collect::<Vec<_>>();
+   clear_winner("FieldState text_get", ranked.iter().copied(), 2).or_else(|err| {
+      let read = ranked
+         .iter()
+         .map(|&(_, func)| func)
+         .filter(|&func| read_by_set_value(func))
+         .collect::<Vec<_>>();
+      only(read, "FieldState text_get set_value reads").map_err(|_| err)
+   })
 }
 
 /// `(entities, EntityMap::get)` when `func` opens like `text_get(out, field,

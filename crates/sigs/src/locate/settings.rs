@@ -22,6 +22,10 @@ use crate::{
       },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg,
+      },
       stack_arity,
       x86_frame,
    },
@@ -240,6 +244,17 @@ fn subtracts(ix: &Index<'_>, step: &Step) -> Option<(Reg, u64)> {
 pub struct Section {
    pub func:        usize,
    pub page_offset: usize,
+   pub args:        SectionArgs,
+}
+
+/// How `host::section`'s arguments arrive at [`Section::func`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SectionArgs {
+   /// `fn(sret, state, data, vtable, window, cx)`.
+   Direct,
+   /// `fn(sret, span: u16, &(state, data, vtable, window, cx))`, the render
+   /// inlined into the profiler span's closure.
+   Packed,
 }
 
 /// The one function that loads both the Privacy and Notifications pages'
@@ -253,38 +268,64 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
 
    let func = ix
       .literal(b"privacy-loading")
-      .and(&ix.literal(b"notifications-loading"))
       .one("settings page loading ids load")?;
    // The hidden return pointer takes the first argument register on x86-64
    // and x8 on arm64, so `self` arrives second or first.
    let this = ix.isa.slot_arg(0).ok_or("no self register")?;
    // 2.0.100825 Linux spills `self` and reloads it before the read.
-   let steps = func.flat_steps();
-   let mut page_offset = None;
-   flow::follow(ix.isa, &steps[..steps.len().min(HEAD)], this, |step, holds| {
-      match step.op {
-         // Build 2383 compares the byte in place.
-         Op::Load {
-            base,
-            offset,
-            size: 1,
-            ..
+   let steps = &func.flat_steps()[..];
+   let head = &steps[..steps.len().min(HEAD)];
+   let page_load = |entry: Reg, from: usize| {
+      let mut page_offset = None;
+      flow::follow(ix.isa, &head[from..], entry, |step, holds| {
+         match step.op {
+            // Build 2383 compares the byte in place.
+            Op::Load {
+               base,
+               offset,
+               size: 1,
+               ..
+            }
+            | Op::CmpMem {
+               base,
+               offset,
+               size: 1,
+               ..
+            } if page_offset.is_none() && holds(base) && (0x100..0x2000).contains(&offset) => {
+               page_offset = usize::try_from(offset).ok();
+            },
+            _ => {},
          }
-         | Op::CmpMem {
+      });
+      page_offset
+   };
+   let packed = || {
+      let args = ix.isa.slot_arg(1)?;
+      let mut loads = Vec::new();
+      flow::follow(ix.isa, head, args, |step, holds| {
+         if let Op::Load {
+            reg,
             base,
-            offset,
-            size: 1,
-            ..
-         } if page_offset.is_none() && holds(base) && (0x100..0x2000).contains(&offset) => {
-            page_offset = usize::try_from(offset).ok();
-         },
-         _ => {},
-      }
-   });
-   let page_offset = page_offset.ok_or("settings section active page load not found")?;
+            offset: 0,
+            size: 8,
+         } = step.op
+            && holds(base)
+         {
+            loads.push((reg, step.at));
+         }
+      });
+      loads
+         .into_iter()
+         .find_map(|(reg, at)| page_load(reg, head.partition_point(|step| step.at <= at)))
+   };
+   let (page_offset, args) = page_load(this, 0)
+      .map(|offset| (offset, SectionArgs::Direct))
+      .or_else(|| packed().map(|offset| (offset, SectionArgs::Packed)))
+      .ok_or("settings section active page load not found")?;
    Ok(Section {
       func: func.start,
       page_offset,
+      args,
    })
 }
 
@@ -560,6 +601,7 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
       })
       .collect::<Vec<_>>();
    let (selected, selected_via, selected_call) = one("sidebar selected-page map", &selected)?;
+   ROW.check(ix, "settings row", row)?;
    Ok(SidebarRows {
       sidebar: sidebar.start,
       sidebar_args: stack_arity(ix, &sidebar),
@@ -600,6 +642,22 @@ pub struct SettingsTitle {
    pub takes_page: bool,
 }
 
+/// `row(out, id, id_len, label, icon, selected, danger, closure) -> out`, as
+/// the runtime's `RowFn` calls it.
+const ROW: Abi = Abi::sret(&[
+   Arg::Ptr,
+   Arg::Scalar,
+   Arg::Ptr,
+   Arg::Scalar,
+   Arg::Scalar,
+   Arg::Scalar,
+   Arg::Ptr,
+]);
+
+/// `translate(out, key, key_len, hash, default) -> out`, as the runtime's
+/// `TranslateFn` calls it.
+const TRANSLATE: Abi = Abi::sret(&[Arg::Ptr, Arg::Scalar, Arg::Scalar, Arg::Ptr]);
+
 /// The page-name function, the translate call each page's case shares (right
 /// after the key's hash is loaded), and the header that names the active
 /// page.
@@ -637,6 +695,7 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
    if ix.outlined(translate, 12).is_some() {
       return Err(format!("the page-name function's translate {translate:#x} is a stub"));
    }
+   TRANSLATE.check(ix, "translate", translate)?;
 
    let sidebar = sidebar_render(ix)?.0.start;
    let page = isize::try_from(page_offset).map_err(|err| err.to_string())?;
@@ -1372,18 +1431,35 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
 /// The Settings layer's render, `fn(sret: *mut AnyElement, layer, window, cx)`.
 ///
 /// The one function that loads both its `layer-trap-` focus-trap id and
-/// `settings-layer`. It draws above `Workspace::render_overlays`, so plugin
-/// modals opened over Settings go inside it.
+/// `settings-layer`, or on 2.0.101557 macOS x64 the `settings-layer` loader
+/// calling the focus trap's builder. It draws above
+/// `Workspace::render_overlays`, so plugin modals opened over Settings go
+/// inside it.
 pub fn settings_layer(ix: &Index<'_>) -> Found<usize> {
    const LAYER: &[u8] = b"settings-layer";
+   const TRAP: &[u8] = b"layer-trap-";
    let names_layer = |func: &Func<'_>| {
       func
          .loads()
          .into_iter()
          .any(|target| ix.image.read(target, LAYER.len()) == Some(LAYER))
    };
-   ix.literal(b"layer-trap-")
-      .filter(names_layer)
-      .one("settings layer render")
-      .map(|func| func.start)
+   let both = ix.literal(TRAP).filter(names_layer);
+   let render = if both.is_empty() {
+      let traps = ix
+         .literal(TRAP)
+         .iter()
+         .map(|func| func.start)
+         .collect::<Vec<_>>();
+      ix.literal(LAYER).filter(|func| {
+         names_layer(func)
+            && func
+               .calls()
+               .iter()
+               .any(|callee| traps.contains(callee))
+      })
+   } else {
+      both
+   };
+   render.one("settings layer render").map(|func| func.start)
 }

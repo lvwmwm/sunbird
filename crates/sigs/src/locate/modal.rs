@@ -33,6 +33,13 @@ use crate::{
    },
    layout,
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       clear_winner,
       entry_hookable,
       gpui_layout::DivLayout,
@@ -139,6 +146,12 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
          "Workspace::render_overlays takes {overlay_args} arguments"
       ));
    }
+   let div_id = div_id(ix)?;
+   Abi::sret(&[Ptr]).check(ix, "Modal::new", modal_new)?;
+   Abi::sret(&[Ptr]).check(ix, "Modal::into_any", modal_into_any)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Modal::child<Div>", modal_child_div)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Modal::footer_button", modal_footer_button)?;
+   Abi::sret(&[Ptr, Ptr, Scalar]).check(ix, "Div::id", div_id)?;
    Ok(Modal {
       overlay_render: overlay.start,
       overlay_args,
@@ -148,7 +161,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
       modal_into_any,
       modal_child_div,
       modal_footer_button,
-      div_id: div_id(ix)?,
+      div_id,
       dismiss: dismiss(ix, div)?,
       layout: ModalLayout {
          size,

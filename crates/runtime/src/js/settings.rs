@@ -230,7 +230,7 @@ fn redact_secrets(registry: &Registry<'_>) {
          })
       })
       .collect::<Vec<String>>();
-   crate::console::redact(secrets);
+   crate::console::redact(crate::console::Owner::Js, secrets);
 }
 
 /// The kind of setting `key` that `spec` describes.
