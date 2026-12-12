@@ -19,7 +19,6 @@ use crate::settings::{
    ICON_PLUGIN,
    ICON_RELOAD,
    ICON_SEARCH,
-   ICON_THEMES,
    PluginFilter,
    Press,
    cards::{

@@ -241,7 +241,15 @@ pub fn switch_row(
 /// states and running `toggle` when pressed.
 pub fn switch_widget(on: bool, toggle: Press) -> Tree {
    let layouts = templates();
-   let mut track = Tree::from_template(&layouts.track_off);
+   let mut row = Tree::from_template(&layouts.switch_row);
+   let track = row
+      .kids
+      .first_mut()
+      .and_then(|row| row.kids.get_mut(2))
+      .and_then(|wrap| (!wrap.kids.is_empty()).then(|| wrap.kids.remove(0)));
+   let Some(mut track) = track else {
+      return row;
+   };
    track.press = Some(toggle);
    let (track_worklet, knob_worklet) = super::batch::switch_worklets();
    animate(&mut track, track_worklet, &layouts.track_off, on);
