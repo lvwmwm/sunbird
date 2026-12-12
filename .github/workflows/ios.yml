@@ -2,6 +2,8 @@ name: ios
 # Builds the iOS loader, `libphoenix.dylib`, for injecting into a decrypted
 # Discord IPA. iOS's SDK only ships with Xcode, so this runs on macOS.
 on:
+  repository_dispatch:
+    types: [ios-loader]
   push:
     branches:
       - work
@@ -41,6 +43,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event.client_payload.ref || github.ref }}
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-apple-ios
