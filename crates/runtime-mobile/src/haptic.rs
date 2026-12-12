@@ -34,13 +34,14 @@ mod ios {
       fn objc_autoreleasePoolPop(pool: *mut c_void);
    }
 
-   #[link(name = "System")]
+   // The main queue's symbol, as `bridge::ios` declares it: the SDK inlines
+   // `dispatch_get_main_queue` down to this global, which is what links.
    unsafe extern "C" {
-      fn dispatch_get_main_queue() -> *mut c_void;
+      static _dispatch_main_q: c_void;
       fn dispatch_async_f(
-         queue: *mut c_void,
+         queue: *const c_void,
          context: *mut c_void,
-         work: extern "C" fn(*mut c_void),
+         work: unsafe extern "C" fn(*mut c_void),
       );
    }
 
@@ -48,14 +49,20 @@ mod ios {
    unsafe extern "C" {}
 
    pub fn impact() {
-      // SAFETY: the main queue is global, and `play` reads its context as the
-      // style number passed here, never as a pointer.
-      unsafe { dispatch_async_f(dispatch_get_main_queue(), without_provenance_mut(LIGHT), play) };
+      // SAFETY: the main queue lives as long as the process, and `play` reads
+      // its context as the style number passed here, never as a pointer.
+      unsafe {
+         dispatch_async_f(
+            &raw const _dispatch_main_q,
+            without_provenance_mut(LIGHT),
+            play,
+         );
+      }
    }
 
    /// Runs on the main queue, where UIKit feedback generators are made and
    /// played. The context is the impact style.
-   extern "C" fn play(context: *mut c_void) {
+   unsafe extern "C" fn play(context: *mut c_void) {
       let style = context.addr();
       // SAFETY: UIKit is linked by the app, the class and selectors exist, and
       // the pool is popped on this thread.
