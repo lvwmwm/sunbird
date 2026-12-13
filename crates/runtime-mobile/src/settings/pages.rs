@@ -28,7 +28,6 @@ use crate::settings::{
    cards::{
       BLURPLE,
       GREEN,
-      RED,
       SURFACE,
       badge,
       bar,
@@ -201,7 +200,7 @@ fn plugin_card(index: usize, plugin: &PluginInfo, query: &str, filter: PluginFil
       .error()
       .map(|error| format!("Failed: {error}"))
       .unwrap_or_else(|| status_line(plugin));
-   let mut trailing = supported.then(|| {
+   let trailing = supported.then(|| {
       let mut switch = switch_widget(plugin.state.is_on(), Press::Toggle(index));
       switch.set(prop!("accessibilityHidden"), Some(Value::Bool(false)));
       switch.set(

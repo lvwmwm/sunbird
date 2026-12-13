@@ -232,7 +232,7 @@ enum PageKind {
 }
 
 /// Which page a filter picker changes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilterKind {
    Plugins,
    Catalog,
