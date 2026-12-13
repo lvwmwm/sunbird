@@ -156,6 +156,32 @@ pub fn value_row(label: &str, value: &str) -> Tree {
    root
 }
 
+/// `root > row > [label, value wrap > value, chevron]`, with `press` kept, for
+/// a value row that opens a page.
+pub fn nav_row(label: &str, value: &str, press: Press) -> Tree {
+   let mut root = Tree::from_template(&templates().value_row);
+   root.props.retain(|(key, _)| !is_radius(*key));
+   root.set(
+      Prop::ACCESSIBILITY_LABEL,
+      Some(text(&format!("{label}, {value}"))),
+   );
+   if let Some(row) = root.kids.first_mut() {
+      if let Some(label_node) = row.kids.get_mut(0) {
+         label_node.set(Prop::TEXT, Some(text(label)));
+      }
+      if let Some(value_node) = row
+         .kids
+         .get_mut(1)
+         .and_then(|wrap| wrap.kids.get_mut(0))
+         .and_then(|inner| inner.kids.get_mut(0))
+      {
+         value_node.set(Prop::TEXT, Some(text(value)));
+      }
+   }
+   root.press = Some(press);
+   root
+}
+
 /// A read-only notice: `title` heads the section and `value` wraps below,
 /// with both in the error tint when `danger`. Tinting the title keeps a notice
 /// that has no description distinct from a normal section heading.

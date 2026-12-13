@@ -22,12 +22,12 @@ use crate::settings::{
    ICON_RELOAD,
    ICON_SEARCH,
    ICON_SETTINGS,
-   ICON_UNINSTALL,
    PluginFilter,
    Press,
    cards::{
       BLURPLE,
       GREEN,
+      RED,
       SURFACE,
       badge,
       bar,
@@ -45,7 +45,7 @@ use crate::settings::{
    rows::{
       InputKind,
       button_row,
-      danger,
+      nav_row,
       section,
       select_row,
       switch_row,
@@ -90,7 +90,7 @@ pub fn plugins_sections(plugins: &[PluginInfo], query: &str, filter: PluginFilte
       Field::PluginSearch,
       query,
       "Search plugins",
-      value_button(
+      nav_row(
          "Filter",
          filter.label(),
          Press::OpenFilter(FilterKind::Plugins),
@@ -130,15 +130,6 @@ fn search_and_filter(
    ];
    rows.extend(extra);
    section("", rows)
-}
-
-/// A value row that opens a page, for a filter's current value.
-fn value_button(label: &str, value: &str, press: Press) -> Tree {
-   let mut root = value_row(label, value);
-   root.press = Some(press);
-   root.set(Prop::ON, Some(Value::Arr(vec![text("press")])));
-   root.set(Prop::ROLE, Some(text("button")));
-   root
 }
 
 /// Names Phoenix's own haptic to play when `tree` is pressed.
@@ -526,48 +517,50 @@ fn listed_rows(
       if row_shown {
          shown += 1;
       }
-      let subtitle = plugin.warning.as_ref().map_or_else(
-         || plugin.description.clone(),
-         |warning| format!("{} \u{26A0} {warning}", plugin.description),
-      );
-      let mut action = if !supported {
-         button_row("Unsupported", ICON_PLUGIN, None, false)
+      let state = if !supported {
+         "Unsupported".to_owned()
+      } else if installing.contains(&plugin.name) {
+         "Installing...".to_owned()
+      } else if present.is_some() {
+         "Installed".to_owned()
+      } else {
+         "Not installed".to_owned()
+      };
+      let trailing = if !supported || installing.contains(&plugin.name) {
+         label(&state, 13.0, 600, Color::Muted.argb())
       } else {
          match present {
-            None if installing.contains(&plugin.name) => {
-               button_row("Installing...", ICON_PLUGIN, None, false)
+            None => haptic(pill("Install", Press::Listed(index))),
+            Some(other) if other.installed => {
+               let mut button = pill("Uninstall", Press::Listed(index));
+               button.set(prop!("background"), Some(Value::I64(RED)));
+               button.set(prop!("activeBackground"), Some(Value::I64(RED & 0xCCFF_FFFF)));
+               haptic(button)
             },
-            None => button_row("Install", ICON_PLUGIN, Some(Press::Listed(index)), false),
-            Some(other) if other.installed => danger(button_row(
-               "Uninstall",
-               ICON_UNINSTALL,
-               Some(Press::Listed(index)),
-               false,
-            )),
-            Some(_) => button_row("Installed", ICON_CHECK, None, false),
+            Some(_) => label("Installed", 13.0, 600, Color::Muted.argb()),
          }
       };
-      action.set(
-         Prop::ACCESSIBILITY_ID,
-         Some(text(&format!("phoenix-catalog-{}", plugin.name))),
-      );
-      let mut card = card(vec![
-         heading(
-            badge(
-               if supported {
-                  BLURPLE
-               } else {
-                  Color::Muted.argb()
-               },
-               40.0,
-               ICON_PLUGIN,
-            ),
-            &plugin.name,
-            &subtitle,
-            None,
+      let mut kids = vec![heading(
+         badge(
+            if supported {
+               BLURPLE
+            } else {
+               Color::Muted.argb()
+            },
+            40.0,
+            ICON_PLUGIN,
          ),
-         action,
-      ]);
+         &plugin.name,
+         &state,
+         Some(trailing),
+      )];
+      if !plugin.description.is_empty() {
+         kids.push(line(&plugin.description, Color::Muted.argb()));
+      }
+      if let Some(warning) = &plugin.warning {
+         kids.push(line(&format!("\u{26A0} {warning}"), Color::Warn.argb()));
+      }
+      let mut card = card(kids);
       card.set(prop!("hidden"), Some(Value::Bool(!row_shown)));
       rows.push(card);
    }
@@ -625,7 +618,7 @@ pub fn install_sections(
          Field::CatalogSearch,
          query,
          "Search plugins",
-         value_button(
+         nav_row(
             "Filter",
             filter.label(),
             Press::OpenFilter(FilterKind::Catalog),
