@@ -29,6 +29,7 @@ use crate::settings::{
       log_lines,
    },
    pages::{
+      filter_sections,
       install_sections,
       main_sections,
       plugins_sections,
@@ -282,6 +283,7 @@ impl Settings {
          Job::Press(Press::OpenMain) => self.open_page(PageKind::Main),
          Job::Press(Press::OpenPlugins) => self.open_page(PageKind::Plugins),
          Job::Press(Press::OpenUpdater) => self.open_page(PageKind::Updater),
+         Job::Press(Press::OpenFilter(kind)) => self.open_page(PageKind::Filter(kind)),
          Job::Press(Press::OpenConsole) => {
             let mut ops = self.open_page(PageKind::Console);
             ops.extend(self.log_ops());
@@ -296,7 +298,9 @@ impl Settings {
          Job::Press(Press::EditCode(index)) => self.open_page(PageKind::Code(index)),
          Job::Press(Press::OpenDiscordUpdate) => self.open_page(PageKind::DiscordUpdate),
          Job::Press(Press::SetPluginFilter(_) | Press::SetCatalogFilter(_)) => {
-            self.rerender_all(None)
+            let mut ops = self.close_top();
+            ops.extend(self.rerender_all(None));
+            ops
          },
          Job::Press(
             press @ (Press::Toggle(_)
@@ -344,6 +348,10 @@ impl Settings {
             )
          },
          PageKind::Updater => ("Updater".to_owned(), updater_sections()),
+         PageKind::Filter(kind) => (
+            "Filter".to_owned(),
+            filter_sections(kind, self.plugin_filter, self.catalog_filter),
+         ),
          PageKind::Console => ("Console".to_owned(), console_sections()),
          PageKind::Install => {
             let query = self

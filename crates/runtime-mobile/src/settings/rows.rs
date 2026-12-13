@@ -7,6 +7,7 @@ use phoenix_ui_mobile::{
       Spring,
       Worklet,
    },
+   prop,
    templates,
 };
 use phoenix_wire::Value;
@@ -256,6 +257,8 @@ pub fn switch_widget(on: bool, toggle: Press) -> Tree {
    if let Some(knob) = track.kids.first_mut() {
       animate(knob, knob_worklet, &layouts.knob_off, on);
    }
+   // Phoenix's own haptic for the press, on iOS and Android alike.
+   track.set(prop!("haptic"), Some(Value::Bool(true)));
    track
 }
 

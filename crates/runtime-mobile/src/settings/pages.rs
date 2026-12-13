@@ -6,7 +6,6 @@ use phoenix_runtime::{
 };
 use phoenix_ui_mobile::{
    Prop,
-   ViewKind,
    prop,
    templates,
 };
@@ -15,6 +14,7 @@ use phoenix_wire::Value;
 use crate::settings::{
    CatalogFilter,
    Field,
+   FilterKind,
    ICON_CHECK,
    ICON_CONSOLE,
    ICON_FILE,
@@ -22,6 +22,7 @@ use crate::settings::{
    ICON_RELOAD,
    ICON_SEARCH,
    ICON_SETTINGS,
+   ICON_UNINSTALL,
    PluginFilter,
    Press,
    cards::{
@@ -29,7 +30,6 @@ use crate::settings::{
       GREEN,
       RED,
       SURFACE,
-      WHITE,
       badge,
       bar,
       card,
@@ -39,7 +39,6 @@ use crate::settings::{
       heading,
       label,
       line,
-      node,
       pill,
       row,
    },
@@ -47,7 +46,9 @@ use crate::settings::{
    rows::{
       InputKind,
       button_row,
+      danger,
       section,
+      select_row,
       switch_row,
       switch_widget,
       text_field,
@@ -90,13 +91,11 @@ pub fn plugins_sections(plugins: &[PluginInfo], query: &str, filter: PluginFilte
       Field::PluginSearch,
       query,
       "Search plugins",
-      filter_chips(&PluginFilter::ALL.map(|option| {
-         (
-            option.label(),
-            option == filter,
-            Press::SetPluginFilter(option),
-         )
-      })),
+      value_button(
+         "Filter",
+         filter.label(),
+         Press::OpenFilter(FilterKind::Plugins),
+      ),
       None,
    )];
    if plugins.is_empty() {
@@ -134,52 +133,50 @@ fn search_and_filter(
    section("", rows)
 }
 
-/// A segmented filter: one track with a segment per option, the picked one
-/// filled in Discord's blurple.
-fn filter_chips(chips: &[(&str, bool, Press)]) -> Tree {
-   let segments = chips
-      .iter()
-      .map(|&(title, selected, press)| {
-         let mut props = vec![
-            (prop!("direction"), Value::Str("row".to_owned())),
-            (prop!("align"), Value::Str("center".to_owned())),
-            (prop!("justify"), Value::Str("center".to_owned())),
-            (prop!("flex"), Value::F64(1.0)),
-            (Prop::HEIGHT, Value::F64(28.0)),
-            (Prop::RADIUS, Value::F64(14.0)),
-            (Prop::ON, Value::Arr(vec![text("press")])),
-            (Prop::ROLE, text("button")),
-            (prop!("accessibilityLabel"), text(title)),
-            (prop!("accessibilitySelected"), Value::Bool(selected)),
-         ];
-         if selected {
-            props.push((prop!("background"), Value::I64(BLURPLE)));
-         }
-         let color = if selected {
-            WHITE
-         } else {
-            Color::Muted.argb()
-         };
-         let mut segment = node(ViewKind::View, props, vec![
-            label(title, 14.0, 600, color),
-         ]);
-         segment.press = Some(press);
-         segment
-      })
-      .collect();
-   node(
-      ViewKind::View,
-      vec![
-         (prop!("direction"), Value::Str("row".to_owned())),
-         (prop!("align"), Value::Str("center".to_owned())),
-         (prop!("width"), Value::Str("fill".to_owned())),
-         (Prop::PADDING, Value::Rect([4.0; 4])),
-         (Prop::HEIGHT, Value::F64(36.0)),
-         (Prop::RADIUS, Value::F64(18.0)),
-         (prop!("background"), Value::I64(SURFACE)),
-      ],
-      segments,
-   )
+/// A value row that opens a page, for a filter's current value.
+fn value_button(label: &str, value: &str, press: Press) -> Tree {
+   let mut root = value_row(label, value);
+   root.press = Some(press);
+   root.set(Prop::ON, Some(Value::Arr(vec![text("press")])));
+   root.set(Prop::ROLE, Some(text("button")));
+   root
+}
+
+/// Names Phoenix's own haptic to play when `tree` is pressed.
+fn haptic(mut tree: Tree) -> Tree {
+   tree.set(prop!("haptic"), Some(Value::Bool(true)));
+   tree
+}
+
+/// The picker page for a filter: one select row per option.
+pub fn filter_sections(
+   kind: FilterKind,
+   plugin_filter: PluginFilter,
+   catalog_filter: CatalogFilter,
+) -> Vec<Tree> {
+   let rows: Vec<Tree> = match kind {
+      FilterKind::Plugins => PluginFilter::ALL
+         .into_iter()
+         .map(|option| {
+            select_row(
+               option.label(),
+               option == plugin_filter,
+               Press::SetPluginFilter(option),
+            )
+         })
+         .collect(),
+      FilterKind::Catalog => CatalogFilter::ALL
+         .into_iter()
+         .map(|option| {
+            select_row(
+               option.label(),
+               option == catalog_filter,
+               Press::SetCatalogFilter(option),
+            )
+         })
+         .collect(),
+   };
+   vec![section("Filter", rows)]
 }
 
 /// Whether `query` appears in `name` or `description`, ignoring case.
@@ -240,7 +237,7 @@ fn plugin_card(index: usize, plugin: &PluginInfo, query: &str, filter: PluginFil
    if let Some(description) = &plugin.header.description {
       kids.push(line(description, Color::Muted.argb()));
    }
-   let mut card = card(kids);
+   let mut card = haptic(card(kids));
    card.press = Some(Press::OpenPlugin(index));
    card.set(Prop::ON, Some(Value::Arr(vec![text("press")])));
    card.set(Prop::ROLE, Some(text("button")));
@@ -251,7 +248,7 @@ fn plugin_card(index: usize, plugin: &PluginInfo, query: &str, filter: PluginFil
 
 /// A round icon button, for a card's settings shortcut.
 fn icon_button(icon: &str, label: &str, press: Press) -> Tree {
-   let mut button = badge(SURFACE, 34.0, icon);
+   let mut button = haptic(badge(SURFACE, 34.0, icon));
    button.press = Some(press);
    button.set(Prop::ON, Some(Value::Arr(vec![text("press")])));
    button.set(Prop::ROLE, Some(text("button")));
@@ -534,23 +531,27 @@ fn listed_rows(
          || plugin.description.clone(),
          |warning| format!("{} \u{26A0} {warning}", plugin.description),
       );
-      let action = if !supported {
-         label("Unsupported", 14.0, 600, Color::Muted.argb())
+      let mut action = if !supported {
+         button_row("Unsupported", ICON_PLUGIN, None, false)
       } else {
          match present {
             None if installing.contains(&plugin.name) => {
-               label("Installing...", 14.0, 600, Color::Muted.argb())
+               button_row("Installing...", ICON_PLUGIN, None, false)
             },
-            None => pill("Install", Press::Listed(index)),
-            Some(other) if other.installed => {
-               let mut button = pill("Uninstall", Press::Listed(index));
-               button.set(prop!("background"), Some(Value::I64(RED)));
-               button.set(prop!("activeBackground"), Some(Value::I64(RED & 0xCCFF_FFFF)));
-               button
-            },
-            Some(_) => label("Installed", 14.0, 600, Color::Muted.argb()),
+            None => button_row("Install", ICON_PLUGIN, Some(Press::Listed(index)), false),
+            Some(other) if other.installed => danger(button_row(
+               "Uninstall",
+               ICON_UNINSTALL,
+               Some(Press::Listed(index)),
+               false,
+            )),
+            Some(_) => button_row("Installed", ICON_CHECK, None, false),
          }
       };
+      action.set(
+         Prop::ACCESSIBILITY_ID,
+         Some(text(&format!("phoenix-catalog-{}", plugin.name))),
+      );
       let mut card = card(vec![
          heading(
             badge(
@@ -566,7 +567,7 @@ fn listed_rows(
             &subtitle,
             None,
          ),
-         row(8.0, vec![grow(action)]),
+         action,
       ]);
       card.set(prop!("hidden"), Some(Value::Bool(!row_shown)));
       rows.push(card);
@@ -625,13 +626,11 @@ pub fn install_sections(
          Field::CatalogSearch,
          query,
          "Search plugins",
-         filter_chips(&CatalogFilter::ALL.map(|option| {
-            (
-               option.label(),
-               option == filter,
-               Press::SetCatalogFilter(option),
-            )
-         })),
+         value_button(
+            "Filter",
+            filter.label(),
+            Press::OpenFilter(FilterKind::Catalog),
+         ),
          Some(switch_row(
             None,
             "Hide installed plugins",

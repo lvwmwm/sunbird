@@ -209,6 +209,8 @@ enum Press {
    SetPluginFilter(PluginFilter),
    /// The Plugin Catalog page's All/Supported/Unsupported filter.
    SetCatalogFilter(CatalogFilter),
+   /// The page that picks one of those filters.
+   OpenFilter(FilterKind),
    /// Whether the install page leaves out the plugins that are already on.
    ToggleHideInstalled,
    Back,
@@ -226,6 +228,14 @@ enum PageKind {
    DiscordUpdate,
    Themes,
    Theme(usize),
+   Filter(FilterKind),
+}
+
+/// Which page a filter picker changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterKind {
+   Plugins,
+   Catalog,
 }
 
 /// What the UI thread hands to the worker. UI ops must not be sent from the

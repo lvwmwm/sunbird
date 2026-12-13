@@ -134,20 +134,6 @@ fn submit(field: Field) {
 
 #[expect(clippy::too_many_lines, reason = "one arm per press")]
 fn press(pressed: Press) {
-   if matches!(
-      pressed,
-      Press::Toggle(_)
-         | Press::Setting(..)
-         | Press::ToggleStaff
-         | Press::ToggleRemoteShell
-         | Press::ToggleChannel
-         | Press::ToggleHideInstalled
-         | Press::SetPluginFilter(_)
-         | Press::SetCatalogFilter(_)
-         | Press::ToggleTheme(_)
-   ) {
-      crate::haptic::impact();
-   }
    match pressed {
       Press::PickFile => crate::picker::pick(crate::settings::picked),
       Press::PickTheme => crate::picker::pick(crate::settings::picked_theme),
@@ -249,6 +235,7 @@ fn press(pressed: Press) {
       Press::OpenMain
       | Press::OpenPlugins
       | Press::OpenUpdater
+      | Press::OpenFilter(_)
       | Press::OpenThemes
       | Press::OpenConsole
       | Press::OpenPlugin(_)
