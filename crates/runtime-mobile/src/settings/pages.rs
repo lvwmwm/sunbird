@@ -6,6 +6,7 @@ use phoenix_runtime::{
 };
 use phoenix_ui_mobile::{
    Prop,
+   ViewKind,
    prop,
    templates,
 };
@@ -28,6 +29,7 @@ use crate::settings::{
       GREEN,
       RED,
       SURFACE,
+      WHITE,
       badge,
       bar,
       card,
@@ -37,6 +39,7 @@ use crate::settings::{
       heading,
       label,
       line,
+      node,
       pill,
       row,
    },
@@ -131,20 +134,52 @@ fn search_and_filter(
    section("", rows)
 }
 
-/// One pill per filter option, the selected one in Discord's blurple.
+/// A segmented filter: one track with a segment per option, the picked one
+/// filled in Discord's blurple.
 fn filter_chips(chips: &[(&str, bool, Press)]) -> Tree {
-   let chips: Vec<Tree> = chips
+   let segments = chips
       .iter()
-      .map(|&(label, selected, press)| {
-         let mut chip = pill(label, press);
-         if !selected {
-            chip.set(prop!("background"), Some(Value::I64(SURFACE)));
-            chip.set(prop!("activeBackground"), Some(Value::I64(SURFACE)));
+      .map(|&(title, selected, press)| {
+         let mut props = vec![
+            (prop!("direction"), Value::Str("row".to_owned())),
+            (prop!("align"), Value::Str("center".to_owned())),
+            (prop!("justify"), Value::Str("center".to_owned())),
+            (prop!("flex"), Value::F64(1.0)),
+            (Prop::HEIGHT, Value::F64(28.0)),
+            (Prop::RADIUS, Value::F64(14.0)),
+            (Prop::ON, Value::Arr(vec![text("press")])),
+            (Prop::ROLE, text("button")),
+            (prop!("accessibilityLabel"), text(title)),
+            (prop!("accessibilitySelected"), Value::Bool(selected)),
+         ];
+         if selected {
+            props.push((prop!("background"), Value::I64(BLURPLE)));
          }
-         chip
+         let color = if selected {
+            WHITE
+         } else {
+            Color::Muted.argb()
+         };
+         let mut segment = node(ViewKind::View, props, vec![
+            label(title, 14.0, 600, color),
+         ]);
+         segment.press = Some(press);
+         segment
       })
       .collect();
-   row(6.0, chips)
+   node(
+      ViewKind::View,
+      vec![
+         (prop!("direction"), Value::Str("row".to_owned())),
+         (prop!("align"), Value::Str("center".to_owned())),
+         (prop!("width"), Value::Str("fill".to_owned())),
+         (Prop::PADDING, Value::Rect([4.0; 4])),
+         (Prop::HEIGHT, Value::F64(36.0)),
+         (Prop::RADIUS, Value::F64(18.0)),
+         (prop!("background"), Value::I64(SURFACE)),
+      ],
+      segments,
+   )
 }
 
 /// Whether `query` appears in `name` or `description`, ignoring case.
@@ -499,7 +534,7 @@ fn listed_rows(
          || plugin.description.clone(),
          |warning| format!("{} \u{26A0} {warning}", plugin.description),
       );
-      let trailing = if !supported {
+      let action = if !supported {
          label("Unsupported", 14.0, 600, Color::Muted.argb())
       } else {
          match present {
@@ -516,20 +551,23 @@ fn listed_rows(
             Some(_) => label("Installed", 14.0, 600, Color::Muted.argb()),
          }
       };
-      let mut card = card(vec![heading(
-         badge(
-            if supported {
-               BLURPLE
-            } else {
-               Color::Muted.argb()
-            },
-            40.0,
-            ICON_PLUGIN,
+      let mut card = card(vec![
+         heading(
+            badge(
+               if supported {
+                  BLURPLE
+               } else {
+                  Color::Muted.argb()
+               },
+               40.0,
+               ICON_PLUGIN,
+            ),
+            &plugin.name,
+            &subtitle,
+            None,
          ),
-         &plugin.name,
-         &subtitle,
-         Some(trailing),
-      )]);
+         row(8.0, vec![grow(action)]),
+      ]);
       card.set(prop!("hidden"), Some(Value::Bool(!row_shown)));
       rows.push(card);
    }
@@ -572,8 +610,8 @@ fn debug_section() -> Tree {
    section("Debug", debug_rows)
 }
 
-/// The URL field and the outcome of the last install come first: under the
-/// plugin list the keyboard covers the field, and the outcome is off screen.
+/// The catalog under its search, filter and hide-installed controls, then the
+/// URL and file installs, and the outcome of the last install.
 pub fn install_sections(
    status: Option<&(String, i64)>,
    plugins: &[PluginInfo],
@@ -583,6 +621,30 @@ pub fn install_sections(
    hide_installed: bool,
 ) -> Vec<Tree> {
    let mut sections = vec![
+      search_and_filter(
+         Field::CatalogSearch,
+         query,
+         "Search plugins",
+         filter_chips(&CatalogFilter::ALL.map(|option| {
+            (
+               option.label(),
+               option == filter,
+               Press::SetCatalogFilter(option),
+            )
+         })),
+         Some(switch_row(
+            None,
+            "Hide installed plugins",
+            None,
+            hide_installed,
+            Press::ToggleHideInstalled,
+            Press::ToggleHideInstalled,
+         )),
+      ),
+      section(
+         "From Sunbird",
+         listed_rows(plugins, installing, query, filter, hide_installed),
+      ),
       section("From a URL", vec![text_field(
          Field::Install,
          Some(ICON_PLUGIN),
@@ -604,29 +666,5 @@ pub fn install_sections(
       line.set(Prop::LINE_HEIGHT, Some(Value::F64(18.0)));
       sections.push(section("", vec![line]));
    }
-   sections.push(search_and_filter(
-      Field::CatalogSearch,
-      query,
-      "Search plugins",
-      filter_chips(&CatalogFilter::ALL.map(|option| {
-         (
-            option.label(),
-            option == filter,
-            Press::SetCatalogFilter(option),
-         )
-      })),
-      Some(switch_row(
-         None,
-         "Hide installed plugins",
-         None,
-         hide_installed,
-         Press::ToggleHideInstalled,
-         Press::ToggleHideInstalled,
-      )),
-   ));
-   sections.push(section(
-      "From Sunbird",
-      listed_rows(plugins, installing, query, filter, hide_installed),
-   ));
    sections
 }

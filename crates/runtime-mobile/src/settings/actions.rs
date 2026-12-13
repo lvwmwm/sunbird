@@ -72,9 +72,16 @@ pub fn act(job: &Job) {
 }
 
 fn submit(field: Field) {
-   // Search boxes keep their text: "go" just dismisses the keyboard, and the
+   // Search boxes keep their text: "go" only dismisses the keyboard, and the
    // next keystroke still filters.
    if matches!(field, Field::PluginSearch | Field::CatalogSearch) {
+      if let Err(err) = crate::host::send(
+         crate::host::Method::KeyboardDismiss,
+         &[],
+         Vec::new(),
+      ) {
+         log::warn!("settings: the keyboard stays up: {err}");
+      }
       return;
    }
    let Some(draft) = settings().drafts.remove(&field) else {
@@ -134,6 +141,9 @@ fn press(pressed: Press) {
          | Press::ToggleStaff
          | Press::ToggleRemoteShell
          | Press::ToggleChannel
+         | Press::ToggleHideInstalled
+         | Press::SetPluginFilter(_)
+         | Press::SetCatalogFilter(_)
          | Press::ToggleTheme(_)
    ) {
       crate::haptic::impact();
