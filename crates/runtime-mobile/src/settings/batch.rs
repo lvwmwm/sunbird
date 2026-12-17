@@ -35,14 +35,17 @@ use crate::{
    bridge::Action,
    settings::{
       Entry,
+      ICON_FILE,
       ICON_PLUGIN,
+      ICON_RELOAD,
+      ICON_SETTINGS,
+      ICON_THEMES,
       Job,
       Navigator,
       Press,
       Rows,
       Screen,
       Settings,
-      TITLE,
       WORKER,
       rows::{
          button_row,
@@ -231,7 +234,20 @@ fn text_of(payload: &Value) -> Option<String> {
 
 impl Settings {
    pub(super) fn entry_ops(&mut self) -> (Entry, Vec<Op>) {
-      let mut rows = vec![button_row(TITLE, ICON_PLUGIN, Some(Press::OpenMain), true)];
+      // One row per page, grouped under a header like desktop's sidebar
+      // category, so each opens its page directly.
+      let mut rows = vec![
+         button_row("General", ICON_SETTINGS, Some(Press::OpenMain), true),
+         button_row("Plugins", ICON_PLUGIN, Some(Press::OpenPlugins), true),
+         button_row("Themes", ICON_THEMES, Some(Press::OpenThemes), true),
+         button_row(
+            "Plugin Catalog",
+            ICON_FILE,
+            Some(Press::OpenInstall),
+            true,
+         ),
+         button_row("Updater", ICON_RELOAD, Some(Press::OpenUpdater), true),
+      ];
       for (id, label, icon) in super::plugin_entries() {
          rows.push(button_row(
             &label,
@@ -240,7 +256,7 @@ impl Settings {
             true,
          ));
       }
-      let mut section = section("", rows);
+      let mut section = section("Sunbird", rows);
       let mut ops = Vec::new();
       let root = self.build(&mut section, None, &mut ops);
       (

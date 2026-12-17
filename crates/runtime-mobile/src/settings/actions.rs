@@ -72,11 +72,44 @@ pub fn act(job: &Job) {
             },
          }
       },
-      Job::Press(pressed) => press(pressed),
+      Job::Press(pressed) => {
+         if flips(pressed) {
+            crate::bridge::replay_haptic();
+         }
+         press(pressed);
+      },
    }
 }
 
+/// Whether `pressed` changes a setting and should feel like a switch.
+const fn flips(pressed: Press) -> bool {
+   matches!(
+      pressed,
+      Press::Toggle(_)
+         | Press::Setting(..)
+         | Press::Choose(..)
+         | Press::ToggleStaff
+         | Press::ToggleRemoteShell
+         | Press::ToggleChannel
+         | Press::ToggleTheme(_)
+         | Press::ThemeParam(..)
+         | Press::ToggleHideInstalled
+   )
+}
+
 fn submit(field: Field) {
+   // Search boxes keep their text: "go" only dismisses the keyboard, and the
+   // next keystroke still filters.
+   if matches!(field, Field::PluginSearch | Field::CatalogSearch) {
+      if let Err(err) = crate::host::send(
+         crate::host::Method::KeyboardDismiss,
+         &[],
+         Vec::new(),
+      ) {
+         log::warn!("settings: the keyboard stays up: {err}");
+      }
+      return;
+   }
    let Some(draft) = settings().drafts.remove(&field) else {
       return;
    };
@@ -118,7 +151,13 @@ fn submit(field: Field) {
          };
          phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
       },
-      Field::Eval | Field::Install | Field::ThemeUrl | Field::Repository | Field::Code(_) => {},
+      Field::Eval
+      | Field::Install
+      | Field::ThemeUrl
+      | Field::Repository
+      | Field::PluginSearch
+      | Field::CatalogSearch
+      | Field::Code(_) => {},
    }
 }
 
@@ -230,6 +269,8 @@ fn press(pressed: Press) {
       },
       Press::PluginEntry(id) => crate::js::settings_entry_pressed(id),
       Press::OpenMain
+      | Press::OpenPlugins
+      | Press::OpenUpdater
       | Press::OpenThemes
       | Press::OpenConsole
       | Press::OpenPlugin(_)

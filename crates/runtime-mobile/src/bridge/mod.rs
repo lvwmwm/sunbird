@@ -56,6 +56,8 @@ static SINKS: RwLock<Vec<Box<dyn Sink>>> = RwLock::new(Vec::new());
 static WATCHING: AtomicBool = AtomicBool::new(false);
 static HAPTICS_DISABLED: AtomicBool = AtomicBool::new(false);
 static HAPTICS_LOCKS: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+/// The last haptic the guest asked the host for, as a whole call frame.
+static LAST_HAPTIC: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 /// The host's `UIManager` parses a batch on the caller's thread, so Rust's
 /// batches and [`apply_ops`] share this lock. It is held while the sinks run,
 /// so a follow-up batch a sink queues lands after the batch that made its
@@ -134,6 +136,61 @@ fn haptics_locks(change: impl FnOnce(&mut Vec<(u64, String)>)) {
    HAPTICS_DISABLED.store(!locks.is_empty(), Ordering::Release);
 }
 
+/// Where the last haptic is kept between starts.
+fn haptic_file() -> Option<std::path::PathBuf> {
+   phoenix_runtime::state().map(|state| state.home.join("haptic-call.bin"))
+}
+
+/// Whether `frame` targets this build's Haptics module; host numbers change
+/// between builds.
+fn haptic_here(frame: &[u8]) -> bool {
+   let Ok(call) = phoenix_wire::HostCall::decode(frame) else {
+      return false;
+   };
+   crate::host::table()
+      .and_then(|host| host.module(crate::host::Module::Haptics))
+      == Some(call.module)
+}
+
+/// Keeps a Haptics call so [`replay_haptic`] can play it for presses the guest
+/// never handles.
+fn remember_haptic(frame: &[u8]) {
+   let Ok(call) = phoenix_wire::HostCall::decode(frame) else {
+      return;
+   };
+   let frame = call.encode();
+   let mut last = LAST_HAPTIC.lock().unwrap_or_else(PoisonError::into_inner);
+   if last.as_deref() == Some(frame.as_slice()) {
+      return;
+   }
+   *last = Some(frame.clone());
+   drop(last);
+   // A start's own haptics must not replace the saved one, so only save from
+   // Settings.
+   if crate::settings::screen_open()
+      && let Some(path) = haptic_file()
+   {
+      let _ = std::fs::write(path, frame);
+   }
+}
+
+/// Plays the saved haptic, or this session's last, for our own presses. The
+/// saved one wins so a start's haptics do not change the feel.
+pub fn replay_haptic() {
+   let frame = haptic_file()
+      .and_then(|path| std::fs::read(path).ok())
+      .filter(|frame| haptic_here(frame))
+      .or_else(|| {
+         LAST_HAPTIC
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+      });
+   if let Some(frame) = frame {
+      let _ = invoke(&frame);
+   }
+}
+
 /// A guest-to-host call that is not a UI batch. `frame` reads the whole frame,
 /// which only Discord's requests and theme need.
 fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
@@ -142,8 +199,13 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
    {
       phoenix_runtime::remote::record(&crate::debug::Trace::HostCall { module, method });
    }
-   if haptics_disabled() && crate::host::is_module(head, crate::host::Module::Haptics) {
-      return Action::Drop;
+   if crate::host::is_module(head, crate::host::Module::Haptics) {
+      remember_haptic(&frame());
+      return if haptics_disabled() {
+         Action::Drop
+      } else {
+         Action::Pass
+      };
    }
    if crate::settings::theme::wants(head) {
       let frame = frame();

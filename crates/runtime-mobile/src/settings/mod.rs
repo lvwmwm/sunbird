@@ -76,21 +76,38 @@ const FIRST_ID: i32 = 0x5000_0000;
 /// The host drops motion slots at or above 65536, and Rust counts its own up
 /// from 0, so phoenix takes them downward from the top.
 const SLOT_END: i32 = 1 << 16;
+
+/// iOS and Android name their Phoenix icons differently, so each is picked
+/// per platform. The names were checked against the iOS IPA's asset manifest
+/// where one exists.
+const fn icon(ios: &'static str, android: &'static str) -> &'static str {
+   if cfg!(target_os = "ios") {
+      ios
+   } else {
+      android
+   }
+}
+
 /// The Settings row and the page it opens.
 const TITLE: &str = "Sunbird";
-const ICON_PLUGIN: &str = "res://ic_mana_puzzle_piece_plus";
+const ICON_PLUGIN: &str = icon("res://ic_mana_puzzle_piece", "res://ic_mana_puzzle_piece_plus");
 pub const ICON_CHECK: &str = "res://ic_mana_checkmark_large";
-const ICON_RELOAD: &str = "res://ic_mana_puzzle_piece_retry";
-const ICON_UNINSTALL: &str = "res://ic_mana_puzzle_piece_minus";
-const ICON_CONSOLE: &str = "res://ic_mana_angle_brackets";
-const ICON_FILE: &str = "res://ic_mana_image_file_up";
-const ICON_THEMES: &str = "res://ic_mana_paintbrush_thick";
+const ICON_RELOAD: &str = icon("res://ic_mana_retry", "res://ic_mana_puzzle_piece_retry");
+const ICON_UNINSTALL: &str = icon("res://ic_mana_trash", "res://ic_mana_puzzle_piece_minus");
+const ICON_CONSOLE: &str = icon("res://ic_mana_bug", "res://ic_mana_angle_brackets");
+const ICON_FILE: &str = icon("res://ic_mana_file_up", "res://ic_mana_image_file_up");
+const ICON_THEMES: &str = icon("res://ic_mana_paint_palette", "res://ic_mana_paintbrush_thick");
+const ICON_SETTINGS: &str = icon("res://ic_mana_settings", "res://ic_mana_settings_circle");
+const ICON_SEARCH: &str = "res://ic_mana_magnifying_glass";
 const ICON_EXPORT: &str = "res://ic_mana_cloud_upload";
+
 /// Plugins are named by their index in [`phoenix_runtime::plugins`] as of the
 /// last render, which every install follows with a fresh one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Press {
    OpenMain,
+   OpenPlugins,
+   OpenUpdater,
    OpenConsole,
    OpenInstall,
    OpenPlugin(usize),
@@ -154,6 +171,8 @@ enum Press {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PageKind {
    Main,
+   Plugins,
+   Updater,
    Console,
    Install,
    Plugin(usize),
@@ -186,6 +205,9 @@ enum Field {
    Eval,
    Install,
    ThemeUrl,
+   /// The Plugins and Plugin Catalog pages' search boxes.
+   PluginSearch,
+   CatalogSearch,
    /// A number or color `@param`, indexed like [`Press::ThemeParam`].
    ThemeParam(usize, usize),
    /// A plugin repository to add.
@@ -311,6 +333,14 @@ fn settings() -> MutexGuard<'static, Settings> {
    SETTINGS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether Discord's Settings screen is open, where a haptic is a person's
+/// press. Never blocks, so the guest thread can ask.
+pub fn screen_open() -> bool {
+   SETTINGS
+      .try_lock()
+      .is_ok_and(|state| state.screen.is_some())
+}
+
 struct SettingsSink;
 
 impl Sink for SettingsSink {
@@ -359,6 +389,8 @@ pub fn start() {
                      | Field::Install
                      | Field::Repository
                      | Field::ThemeUrl
+                     | Field::PluginSearch
+                     | Field::CatalogSearch
                      | Field::ThemeParam(..) => true,
                      Field::Setting(index, _) | Field::Code(index) => {
                         old.get(index)
@@ -394,7 +426,7 @@ pub fn start() {
 #[cfg(target_os = "android")]
 fn open_discord_update() {
    if let Some(worker) = WORKER.get() {
-      let _ = worker.send(Job::Press(Press::OpenMain));
+      let _ = worker.send(Job::Press(Press::OpenUpdater));
       let _ = worker.send(Job::Press(Press::OpenDiscordUpdate));
    }
 }

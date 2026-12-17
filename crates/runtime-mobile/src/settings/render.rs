@@ -20,7 +20,6 @@ use crate::settings::{
    Press,
    Settings,
    Slot,
-   TITLE,
    code::{
       code_sections,
       code_spans,
@@ -32,6 +31,8 @@ use crate::settings::{
    pages::{
       install_sections,
       main_sections,
+      plugins_sections,
+      updater_sections,
    },
    plugin::plugin_sections,
    themes,
@@ -217,7 +218,7 @@ impl Settings {
    pub fn run(&mut self, job: Job) -> Vec<Op> {
       match job {
          Job::Draft(field, draft) => {
-            let ops = match field {
+            let mut ops = match field {
                Field::Code(_) => {
                   self
                      .slots()
@@ -232,7 +233,11 @@ impl Settings {
                },
                _ => Vec::new(),
             };
+            let search = matches!(field, Field::PluginSearch | Field::CatalogSearch);
             self.drafts.insert(field, draft);
+            if search {
+               ops.extend(self.rerender_all(None));
+            }
             ops
          },
          Job::Log => self.log_ops(),
@@ -242,7 +247,7 @@ impl Settings {
             ops.extend(self.clear_ops(Field::Eval));
             ops
          },
-         Job::Submit(Field::Code(_))
+         Job::Submit(Field::PluginSearch | Field::CatalogSearch | Field::Code(_))
          | Job::Press(
             Press::PickFile
             | Press::ExportList
@@ -280,6 +285,8 @@ impl Settings {
             self.open_page(PageKind::Themes)
          },
          Job::Press(Press::OpenMain) => self.open_page(PageKind::Main),
+         Job::Press(Press::OpenPlugins) => self.open_page(PageKind::Plugins),
+         Job::Press(Press::OpenUpdater) => self.open_page(PageKind::Updater),
          Job::Press(Press::OpenConsole) => {
             let mut ops = self.open_page(PageKind::Console);
             ops.extend(self.log_ops());
@@ -326,15 +333,28 @@ impl Settings {
 
    fn render(&self, kind: PageKind) -> (String, Vec<Tree>) {
       match kind {
-         PageKind::Main => (TITLE.to_owned(), main_sections(&self.plugins)),
+         PageKind::Main => ("General".to_owned(), main_sections(&self.plugins)),
+         PageKind::Plugins => {
+            let query = self
+               .drafts
+               .get(&Field::PluginSearch)
+               .map_or("", String::as_str);
+            ("Plugins".to_owned(), plugins_sections(&self.plugins, query))
+         },
+         PageKind::Updater => ("Updater".to_owned(), updater_sections()),
          PageKind::Console => ("Console".to_owned(), console_sections()),
          PageKind::Install => {
+            let query = self
+               .drafts
+               .get(&Field::CatalogSearch)
+               .map_or("", String::as_str);
             (
-               "Install plugin".to_owned(),
+               "Plugin Catalog".to_owned(),
                install_sections(
                   self.install_status.as_ref(),
                   &self.plugins,
                   &self.installing,
+                  query,
                   self.hide_installed,
                ),
             )
