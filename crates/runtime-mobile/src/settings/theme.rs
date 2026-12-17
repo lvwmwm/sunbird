@@ -231,6 +231,11 @@ impl Color {
    }
 }
 
+/// Discord's brand color for fills, from the theme showing.
+pub fn brand() -> i64 {
+   crate::themes::painted("control_primary_background_default").map_or(0xFF58_65F2, i64::from)
+}
+
 /// The slot a captured layout color stands for.
 const fn template_slot(color: u32) -> Option<&'static str> {
    Some(match color {

@@ -21,6 +21,7 @@ use crate::settings::{
    Press,
    theme::{
       Color,
+      brand,
       template_color,
    },
    tree::{
@@ -30,7 +31,6 @@ use crate::settings::{
    },
 };
 
-pub const BLURPLE: i64 = 0xFF58_65F2;
 pub const GREEN: i64 = 0xFF23_A55A;
 /// Discord's danger button, the same in light and dark.
 pub const RED: i64 = 0xFFDA_373C;
@@ -216,8 +216,11 @@ fn pressable(mut props: Props, content: Tree, name: &str, press: Press) -> Tree 
          |(_, value)| value.clone(),
       );
    props.extend([
-      (prop!("background"), Value::I64(BLURPLE)),
-      (prop!("activeBackground"), Value::I64(BLURPLE & 0xCCFF_FFFF)),
+      (prop!("background"), Value::I64(brand())),
+      (
+         prop!("activeBackground"),
+         Value::I64(brand() & 0xCCFF_FFFF),
+      ),
       (prop!("align"), Value::Str("center".to_owned())),
       (prop!("justify"), Value::Str("center".to_owned())),
       (Prop::ROLE, text("button")),

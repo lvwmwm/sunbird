@@ -31,7 +31,6 @@ use crate::settings::{
    ICON_UNINSTALL,
    Press,
    cards::{
-      BLURPLE,
       GREEN,
       RED,
       SURFACE,
@@ -56,7 +55,10 @@ use crate::settings::{
       text_field,
       value_row,
    },
-   theme::Color,
+   theme::{
+      Color,
+      brand,
+   },
    tree::{
       Tree,
       text,
@@ -186,7 +188,7 @@ fn plugin_card(index: usize, plugin: &PluginInfo, query: &str) -> Tree {
    let mut kids = vec![plugin_heading(
       badge(
          if supported {
-            BLURPLE
+            brand()
          } else {
             Color::Muted.argb()
          },
@@ -310,7 +312,7 @@ fn sunbird_item() -> Option<Tree> {
       }
    };
    let trailing = if busy {
-      label("Updating", 14.0, 700, BLURPLE)
+      label("Updating", 14.0, 700, brand())
    } else if reinstall {
       pill("Site", Press::OpenSite)
    } else {
@@ -439,12 +441,12 @@ fn discord_item() -> Option<Tree> {
          },
       };
       let mut kids = vec![heading(
-         badge(BLURPLE, 44.0, ICON_RELOAD),
+         badge(brand(), 44.0, ICON_RELOAD),
          &title,
          &subtitle,
          Some(pill(pill_text, Press::OpenDiscordUpdate)),
       )];
-      kids.extend(progress.map(|fraction| bar(fraction, 6.0, BLURPLE)));
+      kids.extend(progress.map(|fraction| bar(fraction, 6.0, brand())));
       Some(column(12.0, kids))
    }
    #[cfg(not(target_os = "android"))]
@@ -610,7 +612,7 @@ fn plugin_row(
    let mut kids = vec![plugin_heading(
       badge(
          if supported {
-            BLURPLE
+            brand()
          } else {
             Color::Muted.argb()
          },

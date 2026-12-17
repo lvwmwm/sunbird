@@ -21,7 +21,6 @@ use crate::{
       ICON_RELOAD,
       Press,
       cards::{
-         BLURPLE,
          GREEN,
          badge,
          bar,
@@ -38,6 +37,7 @@ use crate::{
       },
       theme::{
          Color,
+         brand,
          template_color,
       },
       tree::Tree,
@@ -104,7 +104,7 @@ fn offer(build: &Build, installed: &str) -> Tree {
    };
    card(vec![
       heading(
-         badge(BLURPLE, 52.0, ICON_RELOAD),
+         badge(brand(), 52.0, ICON_RELOAD),
          &format!("Discord {}", build.version_name),
          &subtitle,
          None,
@@ -143,18 +143,18 @@ fn running(build: &Build, progress: &Progress, installed: &str) -> Tree {
    });
    card(vec![
       heading(
-         badge(BLURPLE, 52.0, ICON_RELOAD),
+         badge(brand(), 52.0, ICON_RELOAD),
          "Updating Discord",
          &versions,
          Some(label(
             &format!("{}%", progress.percent()),
             22.0,
             700,
-            BLURPLE,
+            brand(),
          )),
       ),
       column(8.0, vec![
-         bar(progress.fraction(), 8.0, BLURPLE),
+         bar(progress.fraction(), 8.0, brand()),
          row(8.0, vec![
             grow(label(
                &format!(
@@ -200,12 +200,12 @@ fn steps(progress: &Progress, failed: bool) -> Tree {
             (
                fraction_of(progress, index),
                format!("{} / {}", tenths(fetched), tenths(size)),
-               BLURPLE,
+               brand(),
             )
          } else {
-            (0.5, "working\u{2026}".to_owned(), BLURPLE)
+            (0.5, "working\u{2026}".to_owned(), brand())
          };
-         let state_color = if color == BLURPLE {
+         let state_color = if color == brand() {
             Color::Muted.argb()
          } else {
             color
