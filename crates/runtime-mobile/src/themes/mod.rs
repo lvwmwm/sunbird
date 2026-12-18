@@ -175,6 +175,7 @@ pub fn set_theme(frame: &[u8]) -> Action {
    if live::interim(dark) {
       return Action::Drop;
    }
+   live::follows(dark);
    let Some(background) = call.args.field(background_key).cloned() else {
       return Action::Pass;
    };
