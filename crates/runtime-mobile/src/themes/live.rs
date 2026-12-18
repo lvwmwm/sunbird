@@ -451,10 +451,110 @@ fn system_dark() -> Option<bool> {
       keep(dark);
       return Some(dark);
    }
+   #[cfg(target_os = "ios")]
+   if let Some(dark) = interface_dark() {
+      keep(dark);
+      return Some(dark);
+   }
    match APPEARANCE.load(Ordering::Relaxed) {
       1 => Some(true),
       2 => Some(false),
       _ => None,
+   }
+}
+
+#[cfg(target_os = "ios")]
+type Id = *mut std::ffi::c_void;
+#[cfg(target_os = "ios")]
+type Sel = *mut std::ffi::c_void;
+
+#[cfg(target_os = "ios")]
+#[link(name = "objc")]
+unsafe extern "C" {
+   fn objc_getClass(name: *const std::ffi::c_char) -> Id;
+   fn sel_registerName(name: *const std::ffi::c_char) -> Sel;
+   fn objc_msgSend();
+   fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
+   fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "ios")]
+#[link(name = "UIKit", kind = "framework")]
+unsafe extern "C" {}
+
+/// Whether the interface is dark, from UIKit's current trait collection or
+/// the screen's, without waiting for an `@appearance`.
+#[cfg(target_os = "ios")]
+fn interface_dark() -> Option<bool> {
+   use std::{
+      ffi::CStr,
+      mem,
+   };
+
+   /// `objc_msgSend` cast to one method's exact signature, which arm64 needs
+   /// since it passes variadic arguments differently.
+   macro_rules! send {
+      ($name:ident ($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {
+         /// # Safety
+         ///
+         /// `object` is nil or responds to `selector` with this signature.
+         #[allow(clippy::too_many_arguments, reason = "one per argument of the method")]
+         unsafe fn $name(object: Id, selector: Sel $(, $arg: $ty)*) -> $ret {
+            // SAFETY: the caller matches the method's signature.
+            unsafe {
+               let send: unsafe extern "C" fn(Id, Sel $(, $ty)*) -> $ret =
+                  mem::transmute(objc_msgSend as unsafe extern "C" fn());
+               send(object, selector $(, $arg)*)
+            }
+         }
+      };
+   }
+
+   send!(send() -> Id);
+   send!(send_style() -> isize);
+
+   fn class(name: &CStr) -> Id {
+      // SAFETY: a lookup by NUL-terminated name, nil when missing.
+      unsafe { objc_getClass(name.as_ptr()) }
+   }
+
+   fn sel(name: &CStr) -> Sel {
+      // SAFETY: registers or finds a selector by NUL-terminated name.
+      unsafe { sel_registerName(name.as_ptr()) }
+   }
+
+   // SAFETY: the class lookups are by name, each selector has the signature
+   // the cast gives it, and the pool covers the autoreleased results.
+   unsafe {
+      let pool = objc_autoreleasePoolPush();
+      let style = (|| {
+         let traits = class(c"UITraitCollection");
+         if !traits.is_null() {
+            let current = send(traits, sel(c"currentTraitCollection"));
+            if !current.is_null() {
+               let style = send_style(current, sel(c"userInterfaceStyle"));
+               if style != 0 {
+                  return Some(style == 2);
+               }
+            }
+         }
+         let screen = class(c"UIScreen");
+         if !screen.is_null() {
+            let main = send(screen, sel(c"mainScreen"));
+            if !main.is_null() {
+               let traits = send(main, sel(c"traitCollection"));
+               if !traits.is_null() {
+                  let style = send_style(traits, sel(c"userInterfaceStyle"));
+                  if style != 0 {
+                     return Some(style == 2);
+                  }
+               }
+            }
+         }
+         None
+      })();
+      objc_autoreleasePoolPop(pool);
+      style
    }
 }
 
