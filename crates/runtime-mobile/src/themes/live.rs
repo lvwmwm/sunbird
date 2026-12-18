@@ -163,6 +163,12 @@ pub fn names_loaded() {
    }
 }
 
+/// The appearance Discord is switching to, from its `AppState.setTheme`.
+/// It arrives at start, before any `@appearance`, so a pulse can run then.
+pub fn follows(dark: bool) {
+   keep(dark);
+}
+
 /// Whether an `AppState.setTheme` with `dark` is the interim one of the
 /// pulse running.
 pub fn interim(dark: bool) -> bool {
