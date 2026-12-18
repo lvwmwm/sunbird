@@ -31,8 +31,6 @@ use crate::settings::{
    ICON_UNINSTALL,
    Press,
    cards::{
-      GREEN,
-      RED,
       SURFACE,
       badge,
       bar,
@@ -57,7 +55,8 @@ use crate::settings::{
    },
    theme::{
       Color,
-      brand,
+      Role,
+      template_color,
    },
    tree::{
       Tree,
@@ -188,7 +187,7 @@ fn plugin_card(index: usize, plugin: &PluginInfo, query: &str) -> Tree {
    let mut kids = vec![plugin_heading(
       badge(
          if supported {
-            brand()
+            Role::Brand.argb()
          } else {
             Color::Muted.argb()
          },
@@ -236,7 +235,7 @@ fn plugin_heading(
 
 /// A round icon button, for a card's settings shortcut.
 fn icon_button(icon: &str, label: &str, press: Press) -> Tree {
-   let mut button = haptic(badge(SURFACE, 34.0, icon));
+   let mut button = haptic(badge(template_color(SURFACE), 34.0, icon));
    button.press = Some(press);
    button.set(Prop::ON, Some(Value::Arr(vec![text("press")])));
    button.set(Prop::ROLE, Some(text("button")));
@@ -312,14 +311,14 @@ fn sunbird_item() -> Option<Tree> {
       }
    };
    let trailing = if busy {
-      label("Updating", 14.0, 700, brand())
+      label("Updating", 14.0, 700, Role::Brand.argb())
    } else if reinstall {
       pill("Site", Press::OpenSite)
    } else {
       pill("Update", Press::ApplyUpdate)
    };
    let mut kids = vec![heading(
-      badge(GREEN, 44.0, ICON_RELOAD),
+      badge(Role::Positive.argb(), 44.0, ICON_RELOAD),
       &title,
       &subtitle,
       Some(trailing),
@@ -441,12 +440,12 @@ fn discord_item() -> Option<Tree> {
          },
       };
       let mut kids = vec![heading(
-         badge(brand(), 44.0, ICON_RELOAD),
+         badge(Role::Brand.argb(), 44.0, ICON_RELOAD),
          &title,
          &subtitle,
          Some(pill(pill_text, Press::OpenDiscordUpdate)),
       )];
-      kids.extend(progress.map(|fraction| bar(fraction, 6.0, brand())));
+      kids.extend(progress.map(|fraction| bar(fraction, 6.0, Role::Brand.argb())));
       Some(column(12.0, kids))
    }
    #[cfg(not(target_os = "android"))]
@@ -599,10 +598,10 @@ fn plugin_row(
          None => Some(haptic(pill("Install", press))),
          Some(other) if other.installed && ours => {
             let mut button = pill("Uninstall", press);
-            button.set(prop!("background"), Some(Value::I64(RED)));
+            button.set(prop!("background"), Some(Value::I64(Role::Danger.argb())));
             button.set(
                prop!("activeBackground"),
-               Some(Value::I64(RED & 0xCCFF_FFFF)),
+               Some(Value::I64(Role::DangerActive.argb())),
             );
             Some(haptic(button))
          },
@@ -612,7 +611,7 @@ fn plugin_row(
    let mut kids = vec![plugin_heading(
       badge(
          if supported {
-            brand()
+            Role::Brand.argb()
          } else {
             Color::Muted.argb()
          },

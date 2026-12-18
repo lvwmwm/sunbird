@@ -21,7 +21,7 @@ use crate::settings::{
    Press,
    theme::{
       Color,
-      brand,
+      Role,
       template_color,
    },
    tree::{
@@ -31,10 +31,6 @@ use crate::settings::{
    },
 };
 
-pub const GREEN: i64 = 0xFF23_A55A;
-/// Discord's danger button, the same in light and dark.
-pub const RED: i64 = 0xFFDA_373C;
-pub const WHITE: i64 = 0xFFFF_FFFF;
 /// The settings rows' translucent surface and the track under a bar, as the
 /// captured dark layouts have them; [`template_color`] maps them for light.
 pub const SURFACE: i64 = 0x1497_979F;
@@ -142,13 +138,13 @@ pub fn badge(color: i64, size: f64, icon: &str) -> Tree {
             (Prop::URI, text(icon)),
             (prop!("width"), Value::F64(size * 0.55)),
             (Prop::HEIGHT, Value::F64(size * 0.55)),
-            (Prop::TINT, Value::I64(WHITE)),
+            (Prop::TINT, Value::I64(Role::OnBrand.argb())),
             (prop!("scale"), Value::Str("fit".to_owned())),
          ],
          Vec::new(),
       )
    } else {
-      label(icon, size * 0.45, 700, WHITE)
+      label(icon, size * 0.45, 700, Role::OnBrand.argb())
    };
    node(
       ViewKind::View,
@@ -185,7 +181,7 @@ pub fn button(text_value: &str, press: Press) -> Tree {
          (Prop::HEIGHT, Value::F64(48.0)),
          (Prop::RADIUS, Value::F64(10.0)),
       ],
-      label(text_value, 16.0, 700, WHITE),
+      label(text_value, 16.0, 700, Role::OnBrand.argb()),
       text_value,
       press,
    )
@@ -199,7 +195,7 @@ pub fn pill(text_value: &str, press: Press) -> Tree {
          (Prop::RADIUS, Value::F64(17.0)),
          (Prop::PADDING, Value::Rect([16.0, 0.0, 16.0, 0.0])),
       ],
-      label(text_value, 14.0, 700, WHITE),
+      label(text_value, 14.0, 700, Role::OnBrand.argb()),
       text_value,
       press,
    )
@@ -216,10 +212,10 @@ fn pressable(mut props: Props, content: Tree, name: &str, press: Press) -> Tree 
          |(_, value)| value.clone(),
       );
    props.extend([
-      (prop!("background"), Value::I64(brand())),
+      (prop!("background"), Value::I64(Role::Brand.argb())),
       (
          prop!("activeBackground"),
-         Value::I64(brand() & 0xCCFF_FFFF),
+         Value::I64(Role::BrandActive.argb()),
       ),
       (prop!("align"), Value::Str("center".to_owned())),
       (prop!("justify"), Value::Str("center".to_owned())),

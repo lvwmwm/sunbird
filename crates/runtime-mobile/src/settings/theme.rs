@@ -231,9 +231,40 @@ impl Color {
    }
 }
 
-/// Discord's brand color for fills, from the theme showing.
-pub fn brand() -> i64 {
-   crate::themes::painted("control_primary_background_default").map_or(0xFF58_65F2, i64::from)
+/// A color role of Sunbird's own UI, read from Phoenix's slots.
+#[derive(Clone, Copy)]
+pub enum Role {
+   Brand,
+   BrandActive,
+   OnBrand,
+   Danger,
+   DangerActive,
+   Positive,
+}
+
+impl Role {
+   const fn slot(self) -> &'static str {
+      match self {
+         Self::Brand => "control_primary_background_default",
+         Self::BrandActive => "control_primary_background_active",
+         Self::OnBrand => "control_primary_text_default",
+         Self::Danger => "control_critical_primary_background_default",
+         Self::DangerActive => "control_critical_primary_background_active",
+         Self::Positive => "status_positive",
+      }
+   }
+
+   /// ARGB for the theme showing, or the matching text color when this build
+   /// cannot be themed.
+   pub fn argb(self) -> i64 {
+      let fallback = match self {
+         Self::Brand | Self::BrandActive => Color::Accent,
+         Self::OnBrand => Color::Text,
+         Self::Danger | Self::DangerActive => Color::Error,
+         Self::Positive => Color::String,
+      };
+      crate::themes::painted(self.slot()).map_or_else(|| fallback.argb(), i64::from)
+   }
 }
 
 /// The slot a captured layout color stands for.
