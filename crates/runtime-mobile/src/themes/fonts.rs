@@ -206,6 +206,7 @@ pub fn install() {
    send!(send_one(arg: Id) -> Id);
    send!(send_two(arg: Id, size: f64) -> Id);
    send!(send_weight(size: f64, weight: f64) -> Id);
+   send!(send_bool(arg: Id) -> bool);
    send!(send_cstr() -> *const c_char);
 
    fn class(name: &CStr) -> Id {
@@ -231,6 +232,13 @@ pub fn install() {
    ///
    /// `object` is an NSString or nil.
    unsafe fn resolved(object: Id) -> Option<Id> {
+      // SAFETY: `isKindOfClass:` on any object is safe, and the class is
+      // NSString's.
+      if object.is_null()
+         || !unsafe { send_bool(object, sel(c"isKindOfClass:"), class(c"NSString")) }
+      {
+         return None;
+      }
       // SAFETY: an NSString's `UTF8String` is NUL-terminated for its lifetime.
       let at = unsafe { send_cstr(object, sel(c"UTF8String")) };
       if at.is_null() {
@@ -357,7 +365,11 @@ pub fn install() {
    ///
    /// `descriptor` is a UIFontDescriptor or nil.
    unsafe fn renamed_descriptor(descriptor: Id, size: f64) -> Option<Id> {
-      if descriptor.is_null() {
+      // SAFETY: `isKindOfClass:` on any object is safe, and the class is
+      // UIFontDescriptor's.
+      if descriptor.is_null()
+         || !unsafe { send_bool(descriptor, sel(c"isKindOfClass:"), class(c"UIFontDescriptor")) }
+      {
          return None;
       }
       let key = string("NSFontNameAttribute")?;
