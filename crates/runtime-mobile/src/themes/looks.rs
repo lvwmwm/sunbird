@@ -112,9 +112,29 @@ pub fn reload() -> Result<(), String> {
    Ok(())
 }
 
-/// `file`'s radius scale in percent.
+/// `file`'s radius scale in percent: the saved one, else the theme's own.
 pub fn radius(file: &str) -> u16 {
-   config().radius(file)
+   let config = config();
+   if let Some(radius) = config.look(file).radius {
+      return radius;
+   }
+   let Ok(raw) = read_contained_theme(&themes_dir(), file) else {
+      return 100;
+   };
+   let Ok(spec) = ThemeSpec::parse_file(file, &raw) else {
+      return 100;
+   };
+   spec.radius_scale.map_or(100, percent)
+}
+
+/// A radius scale as a whole percent.
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "a theme's radius scale is 0 to 2.5"
+)]
+pub(super) fn percent(scale: f32) -> u16 {
+   (scale * 100.0).round() as u16
 }
 
 /// Whether `file`'s fonts load.
@@ -130,7 +150,7 @@ pub fn set_radius(index: usize, percent: u16) {
    let mut config = config();
    config.looks.entry(theme.file).or_default().radius = Some(percent.min(200));
    save(&config);
-   super::apply_looks(&config);
+   super::apply_looks(&config, &[]);
 }
 
 /// Turns theme `index`'s fonts on or off, showing them at once.
@@ -185,7 +205,7 @@ fn hold(held: Option<Held>) {
 /// theme showing.
 fn show(layers: &[ThemeSpec]) {
    let config = config();
-   super::apply_looks(&config);
+   super::apply_looks(&config, layers);
    super::apply_fonts(&config, layers);
    if let Err(off) = super::show(layers) {
       log::warn!("themes: {off}");

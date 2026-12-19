@@ -92,6 +92,7 @@ const fn flips(pressed: Press) -> bool {
          | Press::ToggleRemoteShell
          | Press::ToggleChannel
          | Press::ToggleTheme(_)
+         | Press::ToggleFonts(_)
          | Press::ThemeParam(..)
          | Press::ToggleHideInstalled
    )

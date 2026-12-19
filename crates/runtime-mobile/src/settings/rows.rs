@@ -248,7 +248,7 @@ pub fn switch_row(
 }
 
 /// A titled slider in Phoenix's settings group, `value` of `steps` positions.
-pub fn slider_row(title: &str, value: u16, steps: u16, press: Press) -> Tree {
+pub fn slider_row(title: &str, value: u16, steps: u16, slot: Slot, press: Press) -> Tree {
    let mut slider = node(
       ViewKind::Slider,
       vec![
@@ -265,10 +265,9 @@ pub fn slider_row(title: &str, value: u16, steps: u16, press: Press) -> Tree {
       Vec::new(),
    );
    slider.press = Some(press);
-   let mut root = column(6.0, vec![
-      label(title, 16.0, 500, Color::Text.argb()),
-      slider,
-   ]);
+   let mut title = label(title, 16.0, 500, Color::Text.argb());
+   title.slot = Some(slot);
+   let mut root = column(6.0, vec![title, slider]);
    root.set(
       prop!("background"),
       Some(Value::I64(template_color(0x1497_979F))),
@@ -289,6 +288,9 @@ pub fn switch_row_extra(
 ) -> Tree {
    let mut root = switch_row(icon, title, subtitle, on, press, toggle);
    if let Some(wrap) = root.kids.first_mut().and_then(|row| row.kids.last_mut()) {
+      wrap.set(prop!("direction"), Some(Value::Str("row".to_owned())));
+      wrap.set(prop!("align"), Some(Value::Str("center".to_owned())));
+      wrap.set(Prop::GAP, Some(Value::F64(6.0)));
       wrap.kids.insert(0, extra);
    }
    root

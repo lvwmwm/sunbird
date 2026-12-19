@@ -230,6 +230,8 @@ enum Field {
 enum Slot {
    Input(Field),
    Log,
+   /// A theme's radius value, by its index in the theme list.
+   Radius(usize),
 }
 
 /// The "Sunbird" row in the Settings list.

@@ -94,11 +94,16 @@ pub fn apply_fonts(config: &ThemeConfig, layers: &[ThemeSpec]) {
 }
 
 /// Takes the radius scale the active theme's settings ask for.
-pub fn apply_looks(config: &ThemeConfig) {
-   let radius = config
-      .active
-      .as_deref()
-      .map_or(100, |file| config.radius(file));
+pub fn apply_looks(config: &ThemeConfig, layers: &[ThemeSpec]) {
+   let radius = config.active.as_deref().map_or(100, |file| {
+      config.look(file).radius.unwrap_or_else(|| {
+         layers
+            .iter()
+            .rev()
+            .find_map(|spec| spec.radius_scale)
+            .map_or(100, looks::percent)
+      })
+   });
    RADIUS.store(radius, Ordering::Relaxed);
 }
 
@@ -213,8 +218,8 @@ pub fn start(image: &'static Image<'static>, home: &Path) {
    let located = began.elapsed();
    let result = found.and_then(|tables| {
       let config = load_config(&config_path(home));
-      apply_looks(&config);
       let spec = load_active_spec(&themes_dir(home), &config);
+      apply_looks(&config, spec.as_slice());
       let painted = tables.map.paint(spec.as_slice());
       // SAFETY: the pointer words still hold the const tables, so nothing
       // reads the buffers yet.

@@ -15,6 +15,7 @@ use crate::{
    settings::{
       Field,
       ICON_FILE,
+      Slot,
       ICON_THEMES,
       Press,
       console::log_line,
@@ -131,10 +132,12 @@ pub fn theme_page(index: usize) -> (String, Vec<Tree>) {
       switch.push(value_row("Colors set", &value));
    }
    sections.push(section("", switch));
+   let radius = looks::radius(&theme.file);
    let mut look_rows = vec![slider_row(
-      "Corner radius",
-      looks::radius(&theme.file) / super::RADIUS_STEP,
+      &radius_text(radius),
+      radius / super::RADIUS_STEP,
       200 / super::RADIUS_STEP,
+      Slot::Radius(index),
       Press::SetRadius(index, 0),
    )];
    if cfg!(target_os = "ios") {
@@ -166,6 +169,11 @@ pub fn theme_page(index: usize) -> (String, Vec<Tree>) {
    info.push(value_row("File", &theme.file));
    sections.push(section("Info", info));
    (theme.name, sections)
+}
+
+/// The radius row's own text, for its value `percent`.
+pub fn radius_text(percent: u16) -> String {
+   format!("Corner radius: {percent}%")
 }
 
 /// Why theming is off, or a restart it waits on.
