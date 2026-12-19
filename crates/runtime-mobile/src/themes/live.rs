@@ -337,12 +337,22 @@ impl Live {
       let Some(cell) = cell else {
          return;
       };
-      // Guessing would flip a user who pinned a theme against the system's
-      // appearance, so without it the change waits on a restart.
-      let Some(dark) = system_dark() else {
-         log::info!("themes: the system appearance is unknown, so the change shows on restart");
-         self.pending = true;
-         return;
+      // A plain base says which appearance the guest shows, so the pulse
+      // returns to it whatever the system says. Any other base would end on a
+      // plain one, replacing the user's theme, so it needs the system's.
+      let dark = match usize::from(cell.base) {
+         base if base == Base::Darker.index() => true,
+         base if base == Base::Light.index() => false,
+         _ => {
+            let Some(dark) = system_dark() else {
+               log::info!(
+                  "themes: the system appearance is unknown, so the change shows on restart"
+               );
+               self.pending = true;
+               return;
+            };
+            dark
+         },
       };
       if usize::from(cell.base) != plain(dark).index() {
          if now < settle {
@@ -533,6 +543,24 @@ fn interface_dark() -> Option<bool> {
             let current = send(traits, sel(c"currentTraitCollection"));
             if !current.is_null() {
                let style = send_style(current, sel(c"userInterfaceStyle"));
+               if style != 0 {
+                  return Some(style == 2);
+               }
+            }
+         }
+         // Discord's own appearance, which can differ from the system's.
+         let application = class(c"UIApplication");
+         if !application.is_null() {
+            let app = send(application, sel(c"sharedApplication"));
+            let windows = (!app.is_null()).then(|| send(app, sel(c"windows")));
+            let window = windows
+               .filter(|windows| !windows.is_null())
+               .map(|windows| send(windows, sel(c"firstObject")));
+            let traits = window
+               .filter(|window| !window.is_null())
+               .map(|window| send(window, sel(c"traitCollection")));
+            if let Some(traits) = traits.filter(|traits| !traits.is_null()) {
+               let style = send_style(traits, sel(c"userInterfaceStyle"));
                if style != 0 {
                   return Some(style == 2);
                }
