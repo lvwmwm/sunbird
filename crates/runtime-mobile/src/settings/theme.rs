@@ -270,7 +270,7 @@ impl Role {
 /// The slot a captured layout color stands for.
 const fn template_slot(color: u32) -> Option<&'static str> {
    Some(match color {
-      0xFF24_2429 => "background_base_low",
+      0xFF24_2429 => "card_background_default",
       0x1497_979F => "interactive_background_default",
       0x1F97_979F => "interactive_background_hover",
       0x3397_979F => "interactive_background_selected",
