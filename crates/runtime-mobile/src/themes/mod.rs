@@ -100,8 +100,8 @@ pub fn apply_looks(config: &ThemeConfig, layers: &[ThemeSpec]) {
          layers
             .iter()
             .rev()
-            .find_map(|spec| spec.radius_scale)
-            .map_or(100, looks::percent)
+            .find_map(looks::spec_radius)
+            .unwrap_or(100)
       })
    });
    RADIUS.store(radius, Ordering::Relaxed);
@@ -190,14 +190,23 @@ fn swap_fonts(ops: &mut [Op]) -> bool {
          if *key != Prop::FONT_FAMILY {
             continue;
          }
-         if let Value::Str(family) = value
-            && let Some((_, to)) = aliases.iter().find(|(from, _)| from == family)
-         {
-            *family = to.clone();
-            changed = true;
+         if let Value::Str(family) = value {
+            // Follow a chain, as one face can rename another's family.
+            let mut name = family.clone();
+            for _ in 0..8 {
+               let Some((_, to)) = aliases.iter().find(|(from, _)| *from == name) else {
+                  break;
+               };
+               name.clone_from(to);
+            }
+            if name != *family {
+               *family = name;
+               changed = true;
+            }
          }
       }
    }
+   drop(aliases);
    changed
 }
 

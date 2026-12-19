@@ -14,6 +14,9 @@ use std::{
 use phoenix_themes::{
    Param,
    Picked,
+   elements::{
+      props::Len,
+   },
    ThemeConfig,
    ThemeSpec,
    import,
@@ -124,7 +127,19 @@ pub fn radius(file: &str) -> u16 {
    let Ok(spec) = ThemeSpec::parse_file(file, &raw) else {
       return 100;
    };
-   spec.radius_scale.map_or(100, percent)
+   spec_radius(&spec).unwrap_or(100)
+}
+
+/// What `spec` itself asks for as a radius percent: its `--radius-scale`, or
+/// 0 when it squares every box.
+pub(super) fn spec_radius(spec: &ThemeSpec) -> Option<u16> {
+   if let Some(scale) = spec.radius_scale {
+      return Some(percent(scale));
+   }
+   match spec.elements().root_radius() {
+      Some(Len::Px(0.0)) => Some(0),
+      _ => None,
+   }
 }
 
 /// A radius scale as a whole percent.

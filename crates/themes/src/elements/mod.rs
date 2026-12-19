@@ -29,6 +29,8 @@ use crate::{
    elements::{
       props::{
          Block,
+         Edges,
+         Len,
          Prop,
          accepts,
          declaration,
@@ -40,6 +42,7 @@ use crate::{
          with_derived,
       },
       selector::{
+         NameSet,
          Selector,
          Target,
       },
@@ -116,6 +119,27 @@ impl fmt::Display for Problem {
 }
 
 impl Elements {
+   /// The radius a rule on the root's box gives every box, if the theme sets
+   /// one, which mobile reads as its global radius.
+   #[must_use]
+   pub fn root_radius(&self) -> Option<Len> {
+      let mut root = NameSet::default();
+      root.insert_name(b"root");
+      [&self.dark, &self.light].into_iter().find_map(|sheet| {
+         sheet.rules.iter().find_map(|rule| {
+            if rule.target() != Target::Box || !root.contains(&rule.required) {
+               return None;
+            }
+            rule.props.iter().find_map(|prop| {
+               match prop {
+                  Prop::Edge(Edges::Radius, 0, len) => Some(*len),
+                  _ => None,
+               }
+            })
+         })
+      })
+   }
+
    /// The element rules of `texts`, read in turn as one sheet, with the
    /// variables of `spec`, whose tokens the token reader read from them.
    pub(crate) fn parse(texts: &[String], spec: &ThemeSpec) -> Self {
