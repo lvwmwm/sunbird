@@ -21,7 +21,6 @@ use std::{
       OnceLock,
       PoisonError,
       atomic::{
-         AtomicBool,
          AtomicU16,
          Ordering,
       },
@@ -74,10 +73,6 @@ static PAINTED: Mutex<Option<Painted>> = Mutex::new(None);
 /// The radius scale of the theme showing, in percent.
 static RADIUS: AtomicU16 = AtomicU16::new(100);
 
-/// The font family swaps the theme showing asks for, old family and new.
-static FONT_ALIASES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-/// Whether [`FONT_ALIASES`] has any, so most batches skip the lock.
-static FONTS: AtomicBool = AtomicBool::new(false);
 
 /// The radius scale showing, 100 for Discord's own.
 pub fn radius() -> u16 {
@@ -89,8 +84,7 @@ pub fn apply_fonts(config: &ThemeConfig, layers: &[ThemeSpec]) {
    let aliases = phoenix_runtime::state().map_or_else(Vec::new, |state| {
       fonts::load(&themes_dir(&state.home), config, layers)
    });
-   FONTS.store(!aliases.is_empty(), Ordering::Relaxed);
-   *FONT_ALIASES.lock().unwrap_or_else(PoisonError::into_inner) = aliases;
+   fonts::set_aliases(aliases);
 }
 
 /// Takes the radius scale the active theme's settings ask for.
@@ -158,7 +152,7 @@ fn scale_radii(ops: &mut [Op]) -> bool {
 /// `action` with the theme's radius scale and font swaps applied to its
 /// batch.
 pub fn apply_batch(action: Action, batch: &[u8]) -> Action {
-   if radius() == 100 && !FONTS.load(Ordering::Relaxed) {
+   if radius() == 100 && !fonts::active() {
       return action;
    }
    match action {
@@ -172,43 +166,9 @@ pub fn apply_batch(action: Action, batch: &[u8]) -> Action {
 
 fn rewritten(batch: &[u8]) -> Option<Vec<u8>> {
    let mut ops = decode(batch).ok()?;
-   (scale_radii(&mut ops) | swap_fonts(&mut ops)).then(|| encode(&ops))
+   (scale_radii(&mut ops) | fonts::swap(&mut ops)).then(|| encode(&ops))
 }
 
-/// Swaps every font family the theme renamed.
-fn swap_fonts(ops: &mut [Op]) -> bool {
-   if !FONTS.load(Ordering::Relaxed) {
-      return false;
-   }
-   let aliases = FONT_ALIASES.lock().unwrap_or_else(PoisonError::into_inner);
-   let mut changed = false;
-   for op in ops {
-      let (Op::Create { props, .. } | Op::Update { props, .. }) = op else {
-         continue;
-      };
-      for (key, value) in props.iter_mut() {
-         if *key != Prop::FONT_FAMILY {
-            continue;
-         }
-         if let Value::Str(family) = value {
-            // Follow a chain, as one face can rename another's family.
-            let mut name = family.clone();
-            for _ in 0..8 {
-               let Some((_, to)) = aliases.iter().find(|(from, _)| *from == name) else {
-                  break;
-               };
-               name.clone_from(to);
-            }
-            if name != *family {
-               *family = name;
-               changed = true;
-            }
-         }
-      }
-   }
-   drop(aliases);
-   changed
-}
 
 pub fn themes_dir(home: &Path) -> PathBuf {
    home.join("themes")
@@ -222,6 +182,7 @@ fn config_path(home: &Path) -> PathBuf {
 /// Phoenix at them. Runs once, before the guest's first render where it can:
 /// from the loader's constructor on Android, and ahead of the bridge on iOS.
 pub fn start(image: &'static Image<'static>, home: &Path) {
+   fonts::install();
    let began = Instant::now();
    let found = Tables::find(image);
    let located = began.elapsed();
