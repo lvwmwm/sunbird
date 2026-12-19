@@ -32,6 +32,10 @@ static ALIASES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 /// Whether any alias is set, so most batches skip the lock.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// The font names the hooks were asked for since the theme changed, by kind,
+/// so the theme page can show what Discord wants.
+static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 #[cfg(target_os = "ios")]
 std::thread_local! {
    /// Set while a replacement font is made, so the hooks do not recurse.
@@ -43,6 +47,25 @@ pub fn set_aliases(aliases: Vec<(String, String)>) {
    let active = !aliases.is_empty();
    *ALIASES.lock().unwrap_or_else(PoisonError::into_inner) = aliases;
    ACTIVE.store(active, Ordering::Relaxed);
+   ASKED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clear();
+}
+
+/// The font names the hooks were asked for, newest last.
+pub fn asked() -> Vec<String> {
+   ASKED.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Records one requested font, keeping the list short.
+#[cfg(target_os = "ios")]
+fn note(kind: &str, name: &str) {
+   let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+   let line = format!("{kind} {name}");
+   if asked.len() < 12 && !asked.contains(&line) {
+      asked.push(line);
+   }
 }
 
 /// Whether a font family swap is set.
@@ -232,6 +255,17 @@ pub fn install() {
    ///
    /// `object` is an NSString or nil.
    unsafe fn resolved(object: Id) -> Option<Id> {
+      let requested = unsafe { text_of(object) }?;
+      note("name", &requested);
+      string(&resolve_requested(&requested)?)
+   }
+
+   /// `object` as text, when it is an NSString.
+   ///
+   /// # Safety
+   ///
+   /// `object` is an ObjC object or nil.
+   unsafe fn text_of(object: Id) -> Option<String> {
       // SAFETY: `isKindOfClass:` on any object is safe, and the class is
       // NSString's.
       if object.is_null()
@@ -245,8 +279,10 @@ pub fn install() {
          return None;
       }
       // SAFETY: as above.
-      let requested = unsafe { CStr::from_ptr(at) }.to_str().ok()?;
-      string(&resolve_requested(requested)?)
+      unsafe { CStr::from_ptr(at) }
+         .to_str()
+         .ok()
+         .map(str::to_owned)
    }
 
    /// The theme's family for Discord's own font, if it has one.
@@ -319,6 +355,7 @@ pub fn install() {
    }
 
    unsafe extern "C" fn system_font(class: Id, selector: Sel, size: f64) -> Id {
+      note("system", &format!("{size}"));
       let original = SYSTEM.load(Ordering::Acquire);
       if original.is_null() {
          return ptr::null_mut();
@@ -339,6 +376,7 @@ pub fn install() {
    }
 
    unsafe extern "C" fn weighted_font(class: Id, selector: Sel, size: f64, weight: f64) -> Id {
+      note("weighted", &format!("{size} {weight}"));
       let original = WEIGHTED.load(Ordering::Acquire);
       if original.is_null() {
          return ptr::null_mut();
@@ -375,6 +413,9 @@ pub fn install() {
       let key = string("NSFontNameAttribute")?;
       // SAFETY: `objectForKey:` reads the descriptor's attributes.
       let name = unsafe { send_one(descriptor, sel(c"objectForKey:"), key) };
+      if let Some(name) = unsafe { text_of(name) } {
+         note("desc", &name);
+      }
       let renamed = unsafe { resolved(name) }?;
       // SAFETY: an instance method with these argument types.
       let descriptor = unsafe { send_two(descriptor, sel(c"fontDescriptorWithName:size:"), renamed, size) };

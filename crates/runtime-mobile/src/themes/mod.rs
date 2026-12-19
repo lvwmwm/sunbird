@@ -87,6 +87,11 @@ pub fn apply_fonts(config: &ThemeConfig, layers: &[ThemeSpec]) {
    fonts::set_aliases(aliases);
 }
 
+/// The font names the hooks were asked for, for the theme page.
+pub fn fonts_asked() -> Vec<String> {
+   fonts::asked()
+}
+
 /// Takes the radius scale the active theme's settings ask for.
 pub fn apply_looks(config: &ThemeConfig, layers: &[ThemeSpec]) {
    let radius = config.active.as_deref().map_or(100, |file| {

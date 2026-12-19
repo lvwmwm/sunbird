@@ -151,6 +151,16 @@ pub fn theme_page(index: usize) -> (String, Vec<Tree>) {
       ));
    }
    sections.push(section("Theme settings", look_rows));
+   let asked = themes::fonts_asked();
+   if !asked.is_empty() {
+      sections.push(section(
+         "Font requests",
+         vec![super::cards::line(
+            &asked.join(", "),
+            super::theme::Color::Muted.argb(),
+         )],
+      ));
+   }
    sections.extend(param_sections(
       index,
       &theme.params,
