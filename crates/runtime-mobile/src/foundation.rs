@@ -28,6 +28,7 @@ use crate::objc::{
    objc_autoreleasePoolPush,
    objc_msgSend,
    sel,
+   sel_registerName,
 };
 
 const UTF8: usize = 4;
@@ -46,7 +47,7 @@ macro_rules! send {
          )
       };
       // SAFETY: a NUL-terminated selector name.
-      let selector = sel(concat!($selector, "\0").as_ref());
+      let selector = unsafe { sel_registerName(concat!($selector, "\0").as_ptr().cast()) };
       // SAFETY: the receiver is a live object of a class that has the selector.
       unsafe { send($receiver, selector $(, $arg)*) }
    }};
