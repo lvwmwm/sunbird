@@ -19,13 +19,24 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
+      atomic::{
+         AtomicU16,
+         Ordering,
+      },
    },
    time::Instant,
 };
 
 use phoenix_hook::image::Image;
+use phoenix_ui_mobile::{
+   Op,
+   Prop,
+   decode,
+   encode,
+};
 use phoenix_sigs::locate::mobile_theme::BASES;
 use phoenix_themes::{
+   ThemeConfig,
    ThemeSpec,
    load_active_spec,
    load_config,
@@ -58,6 +69,95 @@ static TABLES: OnceLock<Result<Tables, Off>> = OnceLock::new();
 /// What the theme showing painted.
 static PAINTED: Mutex<Option<Painted>> = Mutex::new(None);
 
+/// The radius scale of the theme showing, in percent.
+static RADIUS: AtomicU16 = AtomicU16::new(100);
+
+/// The radius scale showing, 100 for Discord's own.
+pub fn radius() -> u16 {
+   RADIUS.load(Ordering::Relaxed)
+}
+
+/// Takes the radius scale the active theme's settings ask for.
+pub fn apply_looks(config: &ThemeConfig, layers: &[ThemeSpec]) {
+   let radius = config.active.as_deref().map_or(100, |file| {
+      config.look(file).radius.unwrap_or_else(|| {
+         layers
+            .iter()
+            .rev()
+            .find_map(looks::spec_radius)
+            .unwrap_or(100)
+      })
+   });
+   RADIUS.store(radius, Ordering::Relaxed);
+}
+
+/// Radius props, which a theme's scale multiplies.
+fn is_radius(key: Prop) -> bool {
+   [
+      Prop::RADIUS,
+      Prop::RADIUS_TOP_LEFT,
+      Prop::RADIUS_TOP_RIGHT,
+      Prop::RADIUS_BOTTOM_LEFT,
+      Prop::RADIUS_BOTTOM_RIGHT,
+   ]
+   .contains(&key)
+}
+
+/// Multiplies every radius in `ops` by the theme's scale.
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "radii are small positive pixels"
+)]
+fn scale_radii(ops: &mut [Op]) -> bool {
+   let percent = radius();
+   if percent == 100 {
+      return false;
+   }
+   let scale = f64::from(percent) / 100.0;
+   let mut changed = false;
+   for op in ops {
+      let (Op::Create { props, .. } | Op::Update { props, .. }) = op else {
+         continue;
+      };
+      for (key, value) in props.iter_mut() {
+         if !is_radius(*key) {
+            continue;
+         }
+         match value {
+            Value::F64(radius) => {
+               *radius *= scale;
+               changed = true;
+            },
+            Value::I32(radius) => {
+               *radius = (f64::from(*radius) * scale).round() as i32;
+               changed = true;
+            },
+            _ => {},
+         }
+      }
+   }
+   changed
+}
+
+/// `action` with the theme's radius scale applied to its batch.
+pub fn apply_batch(action: Action, batch: &[u8]) -> Action {
+   if radius() == 100 {
+      return action;
+   }
+   match action {
+      Action::Drop => Action::Drop,
+      Action::Pass => rewritten(batch).map_or(Action::Pass, Action::Replace),
+      Action::Replace(bytes) => Action::Replace(
+         rewritten(&bytes).unwrap_or(bytes),
+      ),
+   }
+}
+
+fn rewritten(batch: &[u8]) -> Option<Vec<u8>> {
+   let mut ops = decode(batch).ok()?;
+   scale_radii(&mut ops).then(|| encode(&ops))
+}
+
 pub fn themes_dir(home: &Path) -> PathBuf {
    home.join("themes")
 }
@@ -74,7 +174,9 @@ pub fn start(image: &'static Image<'static>, home: &Path) {
    let found = Tables::find(image);
    let located = began.elapsed();
    let result = found.and_then(|tables| {
-      let spec = load_active_spec(&themes_dir(home), &load_config(&config_path(home)));
+      let config = load_config(&config_path(home));
+      let spec = load_active_spec(&themes_dir(home), &config);
+      apply_looks(&config, spec.as_slice());
       let painted = tables.map.paint(spec.as_slice());
       // SAFETY: the pointer words still hold the const tables, so nothing
       // reads the buffers yet.

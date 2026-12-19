@@ -14,6 +14,9 @@ use std::{
 use phoenix_themes::{
    Param,
    Picked,
+   elements::{
+      props::Len,
+   },
    ThemeConfig,
    ThemeSpec,
    import,
@@ -112,6 +115,54 @@ pub fn reload() -> Result<(), String> {
    Ok(())
 }
 
+/// `file`'s radius scale in percent: the saved one, else the theme's own.
+pub fn radius(file: &str) -> u16 {
+   let config = config();
+   if let Some(radius) = config.look(file).radius {
+      return radius;
+   }
+   let Ok(raw) = read_contained_theme(&themes_dir(), file) else {
+      return 100;
+   };
+   let Ok(spec) = ThemeSpec::parse_file(file, &raw) else {
+      return 100;
+   };
+   spec_radius(&spec).unwrap_or(100)
+}
+
+/// What `spec` itself asks for as a radius percent: its `--radius-scale`, or
+/// 0 when it squares every box.
+pub(super) fn spec_radius(spec: &ThemeSpec) -> Option<u16> {
+   if let Some(scale) = spec.radius_scale {
+      return Some(percent(scale));
+   }
+   match spec.elements().root_radius() {
+      Some(Len::Px(0.0)) => Some(0),
+      _ => None,
+   }
+}
+
+/// A radius scale as a whole percent.
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "a theme's radius scale is 0 to 2.5"
+)]
+pub(super) fn percent(scale: f32) -> u16 {
+   (scale * 100.0).round() as u16
+}
+
+/// Sets theme `index`'s radius scale, which applies to what draws next.
+pub fn set_radius(index: usize, percent: u16) {
+   let Some(theme) = list().into_iter().nth(index) else {
+      return;
+   };
+   let mut config = config();
+   config.looks.entry(theme.file).or_default().radius = Some(percent.min(200));
+   save(&config);
+   super::apply_looks(&config, &[]);
+}
+
 /// What was picked for `file`'s `@param`s.
 pub fn picked(file: &str) -> Picked {
    config().picked(file)
@@ -151,6 +202,8 @@ fn hold(held: Option<Held>) {
 /// Shows `layers` once who holds them is known, so every open page lists the
 /// theme showing.
 fn show(layers: &[ThemeSpec]) {
+   let config = config();
+   super::apply_looks(&config, layers);
    if let Err(off) = super::show(layers) {
       log::warn!("themes: {off}");
    }

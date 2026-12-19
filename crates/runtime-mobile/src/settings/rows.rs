@@ -3,6 +3,7 @@
 use phoenix_ui_mobile::{
    Prop,
    Props,
+   ViewKind,
    motion::{
       Spring,
       Worklet,
@@ -19,8 +20,14 @@ use crate::settings::{
    ICON_PLUGIN,
    Press,
    Slot,
+   cards::{
+      column,
+      label,
+      node,
+   },
    theme::{
       Color,
+      template_color,
       template_props,
    },
    tree::{
@@ -249,6 +256,55 @@ pub fn switch_widget(on: bool, toggle: Press, label: &str) -> Option<Tree> {
    track.set(Prop::ACCESSIBILITY_LABEL, Some(text(label)));
    track.set(Prop::ACCESSIBILITY_CHECKED, Some(Value::Bool(on)));
    Some(track)
+}
+
+/// A titled slider in Phoenix's settings group, `value` of `steps` positions.
+pub fn slider_row(title: &str, value: u16, steps: u16, slot: Slot, press: Press) -> Tree {
+   let mut slider = node(
+      ViewKind::Slider,
+      vec![
+         (prop!("width"), Value::Str("fill".to_owned())),
+         (Prop::HEIGHT, Value::F64(40.0)),
+         (prop!("value"), Value::I32(i32::from(value))),
+         (prop!("steps"), Value::I32(i32::from(steps))),
+         (prop!("minTrackTint"), Value::I64(Color::Accent.argb())),
+         (prop!("maxTrackTint"), Value::I64(Color::Muted.argb())),
+         (prop!("thumbTint"), Value::I64(Color::Accent.argb())),
+         (Prop::ON, Value::Arr(vec![text("change")])),
+         (Prop::ACCESSIBILITY_LABEL, text(title)),
+      ],
+      Vec::new(),
+   );
+   slider.press = Some(press);
+   let mut title = label(title, 16.0, 500, Color::Text.argb());
+   title.slot = Some(slot);
+   let mut root = column(6.0, vec![title, slider]);
+   root.set(
+      prop!("background"),
+      Some(Value::I64(template_color(0x1497_979F))),
+   );
+   root.set(Prop::PADDING, Some(Value::Rect([12.0, 10.0, 12.0, 10.0])));
+   root
+}
+
+/// [`switch_row`] with `extra` before its switch, for a row's settings button.
+pub fn switch_row_extra(
+   icon: Option<&str>,
+   title: &str,
+   subtitle: Option<&str>,
+   on: bool,
+   press: Press,
+   toggle: Press,
+   extra: Tree,
+) -> Tree {
+   let mut root = switch_row(icon, title, subtitle, on, press, toggle);
+   if let Some(wrap) = root.kids.first_mut().and_then(|row| row.kids.last_mut()) {
+      wrap.set(prop!("direction"), Some(Value::Str("row".to_owned())));
+      wrap.set(prop!("align"), Some(Value::Str("center".to_owned())));
+      wrap.set(Prop::GAP, Some(Value::F64(6.0)));
+      wrap.kids.insert(0, extra);
+   }
+   root
 }
 
 fn configure_switch(track: &mut Tree, on: bool, toggle: Press) {

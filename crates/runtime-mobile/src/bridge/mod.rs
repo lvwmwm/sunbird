@@ -176,10 +176,12 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
 fn ops(batch: &[u8]) -> (Action, MutexGuard<'static, ()>) {
    crate::themes::rendered();
    let guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-   if !watching() {
-      return (Action::Pass, guard);
-   }
-   (consult(batch, |sink, batch| sink.ops(batch)), guard)
+   let action = if watching() {
+      consult(batch, |sink, batch| sink.ops(batch))
+   } else {
+      Action::Pass
+   };
+   (crate::themes::apply_batch(action, batch), guard)
 }
 
 /// A host-to-guest dispatch frame, through Discord's replies, host events and
@@ -223,6 +225,11 @@ pub fn ready() -> bool {
 /// the main thread, the guest may hold the UI lock while it waits on that
 /// thread.
 pub fn apply_ops(batch: &[u8]) -> bool {
+   let scaled = crate::themes::apply_batch(Action::Pass, batch);
+   let batch = match &scaled {
+      Action::Replace(bytes) => bytes.as_slice(),
+      _ => batch,
+   };
    let mut frame = vec![0; 4];
    frame.extend_from_slice(batch);
    let _guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
