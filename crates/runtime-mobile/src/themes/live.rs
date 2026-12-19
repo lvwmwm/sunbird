@@ -71,12 +71,55 @@ const STEP: Duration = Duration::from_millis(1500);
 /// was just told about, before it counts as a theme a pulse would replace.
 const SETTLE: Duration = Duration::from_millis(300);
 
-/// The system appearance from the last `@appearance`: 0 before one, 1 dark,
-/// 2 light.
-static APPEARANCE: AtomicU8 = AtomicU8::new(0);
+/// The interface appearance, as the app shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Appearance {
+   Unknown,
+   Light,
+   Dark,
+}
 
-fn keep(dark: bool) {
-   APPEARANCE.store(if dark { 1 } else { 2 }, Ordering::Relaxed);
+impl Appearance {
+   const UNKNOWN: u8 = 0;
+   const DARK: u8 = 1;
+   const LIGHT: u8 = 2;
+
+   const fn from_code(code: u8) -> Self {
+      match code {
+         Self::DARK => Self::Dark,
+         Self::LIGHT => Self::Light,
+         _ => Self::Unknown,
+      }
+   }
+
+   const fn code(self) -> u8 {
+      match self {
+         Self::Unknown => Self::UNKNOWN,
+         Self::Dark => Self::DARK,
+         Self::Light => Self::LIGHT,
+      }
+   }
+
+   const fn dark(self) -> Option<bool> {
+      match self {
+         Self::Unknown => None,
+         Self::Dark => Some(true),
+         Self::Light => Some(false),
+      }
+   }
+}
+
+/// The appearance the guest last showed, encoded as [`Appearance`].
+static APPEARANCE: AtomicU8 = AtomicU8::new(Appearance::Unknown.code());
+
+/// Records the appearance the app is showing.
+pub(super) fn keep(dark: bool) {
+   let appearance = if dark { Appearance::Dark } else { Appearance::Light };
+   APPEARANCE.store(appearance.code(), Ordering::Relaxed);
+}
+
+fn appearance() -> Appearance {
+   Appearance::from_code(APPEARANCE.load(Ordering::Relaxed))
 }
 
 enum Sent {
@@ -161,12 +204,6 @@ pub fn names_loaded() {
    if BUSY.load(Ordering::Acquire) {
       crate::bridge::wake();
    }
-}
-
-/// The appearance Discord is switching to, from its `AppState.setTheme`.
-/// It arrives at start, before any `@appearance`, so a pulse can run then.
-pub fn follows(dark: bool) {
-   keep(dark);
 }
 
 /// Whether an `AppState.setTheme` with `dark` is the interim one of the
@@ -258,21 +295,15 @@ impl Live {
             }
          },
          Step::Away(pulse) => {
-            if let Some(cell) = cell.filter(|cell| cell.base != pulse.from) {
-               let dark = system_dark().unwrap_or(pulse.dark);
-               // The system took the other appearance meanwhile, so the key
-               // stays where it went.
-               let to = if dark == pulse.dark {
-                  pulse.from
-               } else {
-                  cell.base
-               };
-               appear(dark);
+            if cell.is_some_and(|cell| cell.base != pulse.from) {
+               // Back to the appearance the pulse started from, whatever the
+               // system says now.
+               appear(pulse.dark);
                let deadline = now + STEP;
                wake_by(deadline);
                self.step = Step::Back {
                   pulse: Pulse { deadline, ..pulse },
-                  to,
+                  to: pulse.from,
                };
             } else if now >= pulse.deadline {
                log::warn!(
@@ -345,10 +376,19 @@ impl Live {
          base if base == Base::Light.index() => false,
          _ => {
             let Some(dark) = system_dark() else {
-               log::info!(
-                  "themes: the system appearance is unknown, so the change shows on restart"
-               );
-               self.pending = true;
+               // The main thread's read may still be on its way.
+               if now < settle {
+                  wake_by(settle);
+                  self.step = Step::Settle {
+                     painted,
+                     until: settle,
+                  };
+               } else {
+                  log::warn!(
+                     "themes: the system appearance is unknown, so the change shows on restart"
+                  );
+                  self.pending = true;
+               }
                return;
             };
             dark
@@ -366,7 +406,7 @@ impl Live {
             let shown = Base::ALL
                .get(usize::from(cell.base))
                .map_or_else(|| format!("base {}", cell.base), |base| format!("{base:?}"));
-            log::info!(
+            log::warn!(
                "themes: Discord shows {shown} where the system appearance gives {:?}, so the \
                 change shows after a restart",
                plain(dark)
@@ -462,127 +502,126 @@ fn system_dark() -> Option<bool> {
       return Some(dark);
    }
    #[cfg(target_os = "ios")]
-   if let Some(dark) = interface_dark() {
-      keep(dark);
-      return Some(dark);
+   {
+      ask_interface();
+      if let Some(dark) = interface().dark() {
+         keep(dark);
+         return Some(dark);
+      }
    }
-   match APPEARANCE.load(Ordering::Relaxed) {
-      1 => Some(true),
-      2 => Some(false),
-      _ => None,
-   }
+   appearance().dark()
 }
 
 #[cfg(target_os = "ios")]
-type Id = *mut std::ffi::c_void;
-#[cfg(target_os = "ios")]
-type Sel = *mut std::ffi::c_void;
+static INTERFACE: AtomicU8 = AtomicU8::new(Appearance::Unknown.code());
 
+/// What UIKit last said the interface shows.
 #[cfg(target_os = "ios")]
-#[link(name = "objc")]
-unsafe extern "C" {
-   fn objc_getClass(name: *const std::ffi::c_char) -> Id;
-   fn sel_registerName(name: *const std::ffi::c_char) -> Sel;
-   fn objc_msgSend();
-   fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
-   fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
+fn interface() -> Appearance {
+   Appearance::from_code(INTERFACE.load(Ordering::Relaxed))
 }
 
+/// Reads UIKit's interface style on the main thread, where its trait
+/// environment is valid, into [`INTERFACE`].
 #[cfg(target_os = "ios")]
-#[link(name = "UIKit", kind = "framework")]
-unsafe extern "C" {}
-
-/// Whether the interface is dark, from UIKit's current trait collection or
-/// the screen's, without waiting for an `@appearance`.
-#[cfg(target_os = "ios")]
-fn interface_dark() -> Option<bool> {
+fn ask_interface() {
    use std::{
-      ffi::CStr,
-      mem,
+      ffi::c_void,
+      ptr,
    };
 
-   /// `objc_msgSend` cast to one method's exact signature, which arm64 needs
-   /// since it passes variadic arguments differently.
+   unsafe extern "C" {
+      static _dispatch_main_q: c_void;
+      fn dispatch_async_f(
+         queue: *const c_void,
+         context: *mut c_void,
+         work: extern "C" fn(*mut c_void),
+      );
+   }
+
+   extern "C" fn read(_: *mut c_void) {
+      let style = read_style();
+      INTERFACE.store(style.code(), Ordering::Relaxed);
+   }
+
+   // SAFETY: the main queue lives as long as the process, and `read` touches
+   // nothing of the caller's.
+   unsafe { dispatch_async_f(&raw const _dispatch_main_q, ptr::null_mut(), read) };
+}
+
+/// The interface style UIKit shows, from the app window or the screen.
+#[cfg(target_os = "ios")]
+fn read_style() -> Appearance {
+   use std::mem;
+
+   use crate::objc::{
+      Id,
+      Sel,
+      class,
+      objc_autoreleasePoolPop,
+      objc_autoreleasePoolPush,
+      objc_msgSend,
+      sel,
+   };
+
+   /// `objc_msgSend` cast to one method's exact signature.
    macro_rules! send {
       ($name:ident ($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {
          /// # Safety
          ///
          /// `object` is nil or responds to `selector` with this signature.
-         #[allow(clippy::too_many_arguments, reason = "one per argument of the method")]
          unsafe fn $name(object: Id, selector: Sel $(, $arg: $ty)*) -> $ret {
             // SAFETY: the caller matches the method's signature.
             unsafe {
-               let send: unsafe extern "C" fn(Id, Sel $(, $ty)*) -> $ret =
+               let call: unsafe extern "C" fn(Id, Sel $(, $ty)*) -> $ret =
                   mem::transmute(objc_msgSend as unsafe extern "C" fn());
-               send(object, selector $(, $arg)*)
+               call(object, selector $(, $arg)*)
             }
          }
       };
    }
-
    send!(send() -> Id);
    send!(send_style() -> isize);
 
-   fn class(name: &CStr) -> Id {
-      // SAFETY: a lookup by NUL-terminated name, nil when missing.
-      unsafe { objc_getClass(name.as_ptr()) }
-   }
-
-   fn sel(name: &CStr) -> Sel {
-      // SAFETY: registers or finds a selector by NUL-terminated name.
-      unsafe { sel_registerName(name.as_ptr()) }
+   const fn style(style: isize) -> Appearance {
+      match style {
+         2 => Appearance::Dark,
+         1 => Appearance::Light,
+         _ => Appearance::Unknown,
+      }
    }
 
    // SAFETY: the class lookups are by name, each selector has the signature
    // the cast gives it, and the pool covers the autoreleased results.
    unsafe {
       let pool = objc_autoreleasePoolPush();
-      let style = (|| {
-         let traits = class(c"UITraitCollection");
-         if !traits.is_null() {
-            let current = send(traits, sel(c"currentTraitCollection"));
-            if !current.is_null() {
-               let style = send_style(current, sel(c"userInterfaceStyle"));
-               if style != 0 {
-                  return Some(style == 2);
-               }
+      let mut found = Appearance::Unknown;
+      let application = class(c"UIApplication");
+      if !application.is_null() {
+         let app = send(application, sel(c"sharedApplication"));
+         let windows = send(app, sel(c"windows"));
+         let window = send(windows, sel(c"firstObject"));
+         if !window.is_null() {
+            let traits = send(window, sel(c"traitCollection"));
+            if !traits.is_null() {
+               found = style(send_style(traits, sel(c"userInterfaceStyle")));
             }
          }
-         // Discord's own appearance, which can differ from the system's.
-         let application = class(c"UIApplication");
-         if !application.is_null() {
-            let app = send(application, sel(c"sharedApplication"));
-            let windows = (!app.is_null()).then(|| send(app, sel(c"windows")));
-            let window = windows
-               .filter(|windows| !windows.is_null())
-               .map(|windows| send(windows, sel(c"firstObject")));
-            let traits = window
-               .filter(|window| !window.is_null())
-               .map(|window| send(window, sel(c"traitCollection")));
-            if let Some(traits) = traits.filter(|traits| !traits.is_null()) {
-               let style = send_style(traits, sel(c"userInterfaceStyle"));
-               if style != 0 {
-                  return Some(style == 2);
-               }
-            }
-         }
+      }
+      if found == Appearance::Unknown {
          let screen = class(c"UIScreen");
          if !screen.is_null() {
             let main = send(screen, sel(c"mainScreen"));
             if !main.is_null() {
                let traits = send(main, sel(c"traitCollection"));
                if !traits.is_null() {
-                  let style = send_style(traits, sel(c"userInterfaceStyle"));
-                  if style != 0 {
-                     return Some(style == 2);
-                  }
+                  found = style(send_style(traits, sel(c"userInterfaceStyle")));
                }
             }
          }
-         None
-      })();
+      }
       objc_autoreleasePoolPop(pool);
-      style
+      found
    }
 }
 

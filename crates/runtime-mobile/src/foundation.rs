@@ -6,7 +6,6 @@ use std::{
    ffi::{
       CStr,
       c_char,
-      c_void,
    },
    mem::transmute,
    ptr,
@@ -21,19 +20,17 @@ use phoenix_runtime::fetch::{
    TIMEOUT_MS,
 };
 
-type Id = *mut c_void;
-type Sel = *const c_void;
+use crate::objc::{
+   Id,
+   Sel,
+   class,
+   objc_autoreleasePoolPop,
+   objc_autoreleasePoolPush,
+   objc_msgSend,
+   sel,
+};
 
 const UTF8: usize = 4;
-
-#[link(name = "objc")]
-unsafe extern "C" {
-   fn objc_getClass(name: *const c_char) -> Id;
-   fn sel_registerName(name: *const c_char) -> Sel;
-   fn objc_msgSend();
-   fn objc_autoreleasePoolPush() -> *mut c_void;
-   fn objc_autoreleasePoolPop(pool: *mut c_void);
-}
 
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {}
@@ -49,15 +46,10 @@ macro_rules! send {
          )
       };
       // SAFETY: a NUL-terminated selector name.
-      let selector = unsafe { sel_registerName(concat!($selector, "\0").as_ptr().cast()) };
+      let selector = sel(concat!($selector, "\0").as_ref());
       // SAFETY: the receiver is a live object of a class that has the selector.
       unsafe { send($receiver, selector $(, $arg)*) }
    }};
-}
-
-fn class(name: &CStr) -> Id {
-   // SAFETY: a NUL-terminated class name.
-   unsafe { objc_getClass(name.as_ptr()) }
 }
 
 /// An autoreleased `NSString` of `text`.
