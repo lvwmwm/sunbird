@@ -7,7 +7,6 @@ use std::{
       CStr,
       c_char,
    },
-   mem::transmute,
    ptr,
    slice,
 };
@@ -22,36 +21,16 @@ use phoenix_runtime::fetch::{
 
 use crate::objc::{
    Id,
-   Sel,
    class,
    objc_autoreleasePoolPop,
    objc_autoreleasePoolPush,
-   objc_msgSend,
-   sel,
-   sel_registerName,
+   send,
 };
 
 const UTF8: usize = 4;
 
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {}
-
-/// `objc_msgSend` cast to one method's signature, which arm64 requires since
-/// it passes no argument count.
-macro_rules! send {
-   ($receiver:expr, $selector:literal $(, $arg:expr => $kind:ty)* ; $ret:ty) => {{
-      // SAFETY: the signature matches the selector's Foundation declaration.
-      let send = unsafe {
-         transmute::<unsafe extern "C" fn(), unsafe extern "C" fn(Id, Sel $(, $kind)*) -> $ret>(
-            objc_msgSend,
-         )
-      };
-      // SAFETY: a NUL-terminated selector name.
-      let selector = unsafe { sel_registerName(concat!($selector, "\0").as_ptr().cast()) };
-      // SAFETY: the receiver is a live object of a class that has the selector.
-      unsafe { send($receiver, selector $(, $arg)*) }
-   }};
-}
 
 /// An autoreleased `NSString` of `text`.
 fn string(text: &str) -> Id {

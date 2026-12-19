@@ -1,4 +1,4 @@
-//! The Objective-C runtime pieces shared by Foundation calls and UIKit reads.
+//! The Objective-C runtime, for Foundation and `UIKit` calls.
 
 use std::ffi::{
    CStr,
@@ -11,7 +11,7 @@ pub type Sel = *mut c_void;
 
 #[link(name = "objc")]
 unsafe extern "C" {
-   pub fn objc_getClass(name: *const c_char) -> Id;
+   fn objc_getClass(name: *const c_char) -> Id;
    pub fn sel_registerName(name: *const c_char) -> Sel;
    pub fn objc_msgSend();
    pub fn objc_autoreleasePoolPush() -> *mut c_void;
@@ -23,7 +23,23 @@ pub fn class(name: &CStr) -> Id {
    unsafe { objc_getClass(name.as_ptr()) }
 }
 
-pub fn sel(name: &CStr) -> Sel {
-   // SAFETY: registers or finds a selector by NUL-terminated name.
-   unsafe { sel_registerName(name.as_ptr()) }
+/// `objc_msgSend` cast to one method's signature, which arm64 requires since
+/// it passes no argument count.
+macro_rules! send {
+   ($receiver:expr, $selector:literal $(, $arg:expr => $kind:ty)* ; $ret:ty) => {{
+      // SAFETY: the signature matches the selector's declaration.
+      let send = unsafe {
+         ::std::mem::transmute::<
+            unsafe extern "C" fn(),
+            unsafe extern "C" fn($crate::objc::Id, $crate::objc::Sel $(, $kind)*) -> $ret,
+         >($crate::objc::objc_msgSend)
+      };
+      let name = concat!($selector, "\0");
+      // SAFETY: a NUL-terminated selector name.
+      let selector = unsafe { $crate::objc::sel_registerName(name.as_ptr().cast()) };
+      // SAFETY: the receiver is nil or a live object of a class that has the
+      // selector.
+      unsafe { send($receiver, selector $(, $arg)*) }
+   }};
 }
+pub(crate) use send;

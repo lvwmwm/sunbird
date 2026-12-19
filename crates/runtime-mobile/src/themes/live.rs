@@ -71,55 +71,12 @@ const STEP: Duration = Duration::from_millis(1500);
 /// was just told about, before it counts as a theme a pulse would replace.
 const SETTLE: Duration = Duration::from_millis(300);
 
-/// The interface appearance, as the app shows it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Appearance {
-   Unknown,
-   Light,
-   Dark,
-}
+/// The system appearance from the last `@appearance` or `UIKit` read: 0 before
+/// one, 1 dark, 2 light.
+static APPEARANCE: AtomicU8 = AtomicU8::new(0);
 
-impl Appearance {
-   const UNKNOWN: u8 = 0;
-   const DARK: u8 = 1;
-   const LIGHT: u8 = 2;
-
-   const fn from_code(code: u8) -> Self {
-      match code {
-         Self::DARK => Self::Dark,
-         Self::LIGHT => Self::Light,
-         _ => Self::Unknown,
-      }
-   }
-
-   const fn code(self) -> u8 {
-      match self {
-         Self::Unknown => Self::UNKNOWN,
-         Self::Dark => Self::DARK,
-         Self::Light => Self::LIGHT,
-      }
-   }
-
-   const fn dark(self) -> Option<bool> {
-      match self {
-         Self::Unknown => None,
-         Self::Dark => Some(true),
-         Self::Light => Some(false),
-      }
-   }
-}
-
-/// The appearance the guest last showed, encoded as [`Appearance`].
-static APPEARANCE: AtomicU8 = AtomicU8::new(Appearance::Unknown.code());
-
-/// Records the appearance the app is showing.
-pub(super) fn keep(dark: bool) {
-   let appearance = if dark { Appearance::Dark } else { Appearance::Light };
-   APPEARANCE.store(appearance.code(), Ordering::Relaxed);
-}
-
-fn appearance() -> Appearance {
-   Appearance::from_code(APPEARANCE.load(Ordering::Relaxed))
+fn keep(dark: bool) {
+   APPEARANCE.store(if dark { 1 } else { 2 }, Ordering::Relaxed);
 }
 
 enum Sent {
@@ -303,7 +260,7 @@ impl Live {
                wake_by(deadline);
                self.step = Step::Back {
                   pulse: Pulse { deadline, ..pulse },
-                  to: pulse.from,
+                  to:    pulse.from,
                };
             } else if now >= pulse.deadline {
                log::warn!(
@@ -368,31 +325,15 @@ impl Live {
       let Some(cell) = cell else {
          return;
       };
-      // A plain base says which appearance the guest shows, so the pulse
-      // returns to it whatever the system says. Any other base would end on a
-      // plain one, replacing the user's theme, so it needs the system's.
-      let dark = match usize::from(cell.base) {
-         base if base == Base::Darker.index() => true,
-         base if base == Base::Light.index() => false,
-         _ => {
-            let Some(dark) = system_dark() else {
-               // The main thread's read may still be on its way.
-               if now < settle {
-                  wake_by(settle);
-                  self.step = Step::Settle {
-                     painted,
-                     until: settle,
-                  };
-               } else {
-                  log::warn!(
-                     "themes: the system appearance is unknown, so the change shows on restart"
-                  );
-                  self.pending = true;
-               }
-               return;
-            };
-            dark
-         },
+      // Without the system's appearance (iOS until UIKit answers), a plain
+      // base says which one the guest shows, and the pulse returns to it.
+      let held = |dark| plain(dark).index() == usize::from(cell.base);
+      let Some(dark) =
+         system_dark().or_else(|| [true, false].into_iter().find(|&dark| held(dark)))
+      else {
+         log::warn!("themes: the system appearance is unknown, so the change shows on restart");
+         self.pending = true;
+         return;
       };
       if usize::from(cell.base) != plain(dark).index() {
          if now < settle {
@@ -501,128 +442,61 @@ fn system_dark() -> Option<bool> {
       keep(dark);
       return Some(dark);
    }
+   // The answer lands after this returns, so the next call has it.
    #[cfg(target_os = "ios")]
-   {
-      ask_interface();
-      if let Some(dark) = interface().dark() {
-         keep(dark);
-         return Some(dark);
-      }
+   ask_ios();
+   match APPEARANCE.load(Ordering::Relaxed) {
+      1 => Some(true),
+      2 => Some(false),
+      _ => None,
    }
-   appearance().dark()
 }
 
+/// Reads the screen's interface style on the main queue, where `UIKit`'s
+/// traits are valid. The screen's, since a window's follows any style the app
+/// overrides it with.
 #[cfg(target_os = "ios")]
-static INTERFACE: AtomicU8 = AtomicU8::new(Appearance::Unknown.code());
-
-/// What UIKit last said the interface shows.
-#[cfg(target_os = "ios")]
-fn interface() -> Appearance {
-   Appearance::from_code(INTERFACE.load(Ordering::Relaxed))
-}
-
-/// Reads UIKit's interface style on the main thread, where its trait
-/// environment is valid, into [`INTERFACE`].
-#[cfg(target_os = "ios")]
-fn ask_interface() {
+fn ask_ios() {
    use std::{
       ffi::c_void,
       ptr,
    };
 
-   unsafe extern "C" {
-      static _dispatch_main_q: c_void;
-      fn dispatch_async_f(
-         queue: *const c_void,
-         context: *mut c_void,
-         work: extern "C" fn(*mut c_void),
-      );
-   }
-
-   extern "C" fn read(_: *mut c_void) {
-      let style = read_style();
-      INTERFACE.store(style.code(), Ordering::Relaxed);
-   }
-
-   // SAFETY: the main queue lives as long as the process, and `read` touches
-   // nothing of the caller's.
-   unsafe { dispatch_async_f(&raw const _dispatch_main_q, ptr::null_mut(), read) };
-}
-
-/// The interface style UIKit shows, from the app window or the screen.
-#[cfg(target_os = "ios")]
-fn read_style() -> Appearance {
-   use std::mem;
-
-   use crate::objc::{
-      Id,
-      Sel,
-      class,
-      objc_autoreleasePoolPop,
-      objc_autoreleasePoolPush,
-      objc_msgSend,
-      sel,
+   use crate::{
+      bridge::ios::{
+         _dispatch_main_q,
+         dispatch_async_f,
+      },
+      objc::{
+         Id,
+         class,
+         objc_autoreleasePoolPop,
+         objc_autoreleasePoolPush,
+         send,
+      },
    };
 
-   /// `objc_msgSend` cast to one method's exact signature.
-   macro_rules! send {
-      ($name:ident ($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {
-         /// # Safety
-         ///
-         /// `object` is nil or responds to `selector` with this signature.
-         unsafe fn $name(object: Id, selector: Sel $(, $arg: $ty)*) -> $ret {
-            // SAFETY: the caller matches the method's signature.
-            unsafe {
-               let call: unsafe extern "C" fn(Id, Sel $(, $ty)*) -> $ret =
-                  mem::transmute(objc_msgSend as unsafe extern "C" fn());
-               call(object, selector $(, $arg)*)
-            }
-         }
-      };
-   }
-   send!(send() -> Id);
-   send!(send_style() -> isize);
-
-   const fn style(style: isize) -> Appearance {
+   extern "C" fn read(_: *mut c_void) {
+      // SAFETY: popped below on the same thread.
+      let pool = unsafe { objc_autoreleasePoolPush() };
+      // A message to nil answers nil or 0, so a missing UIKit reads as
+      // unspecified.
+      let screen = send!(class(c"UIScreen"), "mainScreen"; Id);
+      let traits = send!(screen, "traitCollection"; Id);
+      let style = send!(traits, "userInterfaceStyle"; isize);
+      // SAFETY: the pool pushed above.
+      unsafe { objc_autoreleasePoolPop(pool) };
+      // `UIUserInterfaceStyleLight` and `UIUserInterfaceStyleDark`.
       match style {
-         2 => Appearance::Dark,
-         1 => Appearance::Light,
-         _ => Appearance::Unknown,
+         1 => keep(false),
+         2 => keep(true),
+         _ => {},
       }
    }
 
-   // SAFETY: the class lookups are by name, each selector has the signature
-   // the cast gives it, and the pool covers the autoreleased results.
-   unsafe {
-      let pool = objc_autoreleasePoolPush();
-      let mut found = Appearance::Unknown;
-      let application = class(c"UIApplication");
-      if !application.is_null() {
-         let app = send(application, sel(c"sharedApplication"));
-         let windows = send(app, sel(c"windows"));
-         let window = send(windows, sel(c"firstObject"));
-         if !window.is_null() {
-            let traits = send(window, sel(c"traitCollection"));
-            if !traits.is_null() {
-               found = style(send_style(traits, sel(c"userInterfaceStyle")));
-            }
-         }
-      }
-      if found == Appearance::Unknown {
-         let screen = class(c"UIScreen");
-         if !screen.is_null() {
-            let main = send(screen, sel(c"mainScreen"));
-            if !main.is_null() {
-               let traits = send(main, sel(c"traitCollection"));
-               if !traits.is_null() {
-                  found = style(send_style(traits, sel(c"userInterfaceStyle")));
-               }
-            }
-         }
-      }
-      objc_autoreleasePoolPop(pool);
-      found
-   }
+   // SAFETY: the main queue lives as long as the process, and `read` takes no
+   // context.
+   unsafe { dispatch_async_f(&raw const _dispatch_main_q, ptr::null_mut(), read) };
 }
 
 /// Has the guest dispatch again by `at`, whether it renders or not.
