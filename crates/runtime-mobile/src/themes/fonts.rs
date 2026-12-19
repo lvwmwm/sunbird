@@ -32,6 +32,12 @@ static ALIASES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 /// Whether any alias is set, so most batches skip the lock.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "ios")]
+std::thread_local! {
+   /// Set while a replacement font is made, so the hooks do not recurse.
+   static REPLACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Replaces the aliases with `aliases`.
 pub fn set_aliases(aliases: Vec<(String, String)>) {
    let active = !aliases.is_empty();
@@ -176,6 +182,8 @@ pub fn install() {
    /// as they were before the hook.
    static NAMED: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
    static DESCRIBED: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+   static SYSTEM: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+   static WEIGHTED: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
    /// `objc_msgSend` cast to one method's exact signature.
    macro_rules! send {
@@ -197,6 +205,7 @@ pub fn install() {
    send!(send_text(text: *const c_char) -> Id);
    send!(send_one(arg: Id) -> Id);
    send!(send_two(arg: Id, size: f64) -> Id);
+   send!(send_weight(size: f64, weight: f64) -> Id);
    send!(send_cstr() -> *const c_char);
 
    fn class(name: &CStr) -> Id {
@@ -232,6 +241,28 @@ pub fn install() {
       string(&resolve_requested(requested)?)
    }
 
+   /// The theme's family for Discord's own font, if it has one.
+   fn default_replacement() -> Option<Id> {
+      let requested = {
+         let aliases = ALIASES.lock().unwrap_or_else(PoisonError::into_inner);
+         aliases
+            .iter()
+            .find(|(from, _)| normalized(from) == "ggsans")
+            .or_else(|| aliases.first())
+            .map(|(from, _)| from.clone())?
+      };
+      string(&resolve_requested(&requested)?)
+   }
+
+   /// `+[UIFont fontWithName:size:]` with the recursion guard held.
+   fn make(name: Id, size: f64) -> Id {
+      REPLACING.with(|flag| flag.set(true));
+      // SAFETY: UIFont's `fontWithName:size:` takes an NSString and a size.
+      let font = unsafe { send_two(class(c"UIFont"), sel(c"fontWithName:size:"), name, size) };
+      REPLACING.with(|flag| flag.set(false));
+      font
+   }
+
    unsafe extern "C" fn font_with_name(class: Id, selector: Sel, name: Id, size: f64) -> Id {
       let original = NAMED.load(Ordering::Acquire);
       if original.is_null() {
@@ -242,8 +273,10 @@ pub fn install() {
       let original: unsafe extern "C" fn(Id, Sel, Id, f64) -> Id =
          unsafe { mem::transmute(original) };
       // SAFETY: as above, with the name the theme swaps it for.
-      if let Some(renamed) = unsafe { resolved(name) } {
-         let font = unsafe { original(class, selector, renamed, size) };
+      if !REPLACING.with(std::cell::Cell::get)
+         && let Some(renamed) = unsafe { resolved(name) }
+      {
+         let font = make(renamed, size);
          if !font.is_null() {
             return font;
          }
@@ -275,6 +308,47 @@ pub fn install() {
       }
       // SAFETY: as above, with the caller's descriptor.
       unsafe { original(class, selector, descriptor, size) }
+   }
+
+   unsafe extern "C" fn system_font(class: Id, selector: Sel, size: f64) -> Id {
+      let original = SYSTEM.load(Ordering::Acquire);
+      if original.is_null() {
+         return ptr::null_mut();
+      }
+      // SAFETY: the selector's signature is `systemFontOfSize:`, and the
+      // stored pointer is its original implementation.
+      let original: unsafe extern "C" fn(Id, Sel, f64) -> Id = unsafe { mem::transmute(original) };
+      if !REPLACING.with(std::cell::Cell::get)
+         && let Some(name) = default_replacement()
+      {
+         let font = make(name, size);
+         if !font.is_null() {
+            return font;
+         }
+      }
+      // SAFETY: as above, with the caller's size.
+      unsafe { original(class, selector, size) }
+   }
+
+   unsafe extern "C" fn weighted_font(class: Id, selector: Sel, size: f64, weight: f64) -> Id {
+      let original = WEIGHTED.load(Ordering::Acquire);
+      if original.is_null() {
+         return ptr::null_mut();
+      }
+      // SAFETY: the selector's signature is `systemFontOfSize:weight:`, and
+      // the stored pointer is its original implementation.
+      let original: unsafe extern "C" fn(Id, Sel, f64, f64) -> Id =
+         unsafe { mem::transmute(original) };
+      if !REPLACING.with(std::cell::Cell::get)
+         && let Some(name) = default_replacement()
+      {
+         let font = make(name, size);
+         if !font.is_null() {
+            return font;
+         }
+      }
+      // SAFETY: as above, with the caller's size and weight.
+      unsafe { original(class, selector, size, weight) }
    }
 
    /// `descriptor` with its font name resolved, when the theme renames it.
@@ -324,6 +398,12 @@ pub fn install() {
             c"fontWithDescriptor:size:",
             font_with_descriptor as *mut c_void,
             &DESCRIBED,
+         );
+         install_method(c"systemFontOfSize:", system_font as *mut c_void, &SYSTEM);
+         install_method(
+            c"systemFontOfSize:weight:",
+            weighted_font as *mut c_void,
+            &WEIGHTED,
          );
       }
    }
