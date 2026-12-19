@@ -14,6 +14,7 @@ use serde_json::Value as JsonValue;
 use crate::{
    settings::{
       Field,
+      Slot,
       ICON_THEMES,
       Import,
       Press,
@@ -30,7 +31,9 @@ use crate::{
          notice_section,
          section,
          select_row,
+         slider_row,
          switch_row,
+         switch_row_extra,
          text_field,
          value_row,
       },
@@ -67,13 +70,18 @@ pub fn sections(status: Option<&(String, i64)>) -> Vec<Tree> {
          .description
          .clone()
          .or_else(|| theme.author.as_ref().map(|author| format!("By {author}")));
-      let row = switch_row(
+      let row = switch_row_extra(
          Some(ICON_THEMES),
          &theme.name,
          subtitle.as_deref(),
          active.as_deref() == Some(theme.file.as_str()),
-         Press::OpenTheme(index),
          Press::ToggleTheme(index),
+         Press::ToggleTheme(index),
+         super::pages::icon_button(
+            super::ICON_SETTINGS,
+            &format!("{} settings", theme.name),
+            Press::OpenTheme(index),
+         ),
       );
       let mut item = section("", vec![row]);
       item.filter = Some(Filter::Card(
@@ -133,6 +141,15 @@ pub fn theme_page(index: usize) -> (String, Vec<Tree>) {
       switch.push(value_row("Colors set", &value));
    }
    sections.push(section("", switch));
+   let radius = looks::radius(&theme.file);
+   let look_rows = vec![slider_row(
+      &radius_text(radius),
+      radius / super::RADIUS_STEP,
+      200 / super::RADIUS_STEP,
+      Slot::Radius(index),
+      Press::SetRadius(index, 0),
+   )];
+   sections.push(section("Theme settings", look_rows));
    sections.extend(param_sections(
       index,
       &theme.params,
@@ -151,6 +168,11 @@ pub fn theme_page(index: usize) -> (String, Vec<Tree>) {
    info.push(value_row("File", &theme.file));
    sections.push(section("Info", info));
    (theme.name, sections)
+}
+
+/// The radius row's own text, for its value `percent`.
+pub fn radius_text(percent: u16) -> String {
+   format!("Corner radius: {percent}%")
 }
 
 /// Why theming is off, or a restart it waits on.

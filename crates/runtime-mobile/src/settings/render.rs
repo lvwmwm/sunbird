@@ -367,6 +367,7 @@ impl Settings {
             | Press::ToggleTheme(_)
             | Press::ToggleHideInstalled),
          ) => self.rerender_all(Some(press)),
+         Job::Press(Press::SetRadius(index, percent)) => self.radius_ops(index, percent),
          Job::Press(Press::Back) => self.close_top(),
          Job::Press(Press::Uninstall(_) | Press::DeleteTheme(_)) => {
             let mut ops = self.close_top();
@@ -386,6 +387,23 @@ impl Settings {
             ops
          },
       }
+   }
+
+   /// Sets the radius row's own text to `percent`, without rebuilding the
+   /// page mid-drag.
+   fn radius_ops(&self, index: usize, percent: u16) -> Vec<Op> {
+      self
+         .slots()
+         .find_map(|(id, slot)| (slot == Slot::Radius(index)).then_some(id))
+         .map_or_else(Vec::new, |id| {
+            vec![Op::Update {
+               id,
+               props: vec![(
+                  Prop::TEXT,
+                  text(&themes::radius_text(percent)),
+               )],
+            }]
+         })
    }
 
    fn render(&self, kind: PageKind) -> (String, Vec<Tree>) {

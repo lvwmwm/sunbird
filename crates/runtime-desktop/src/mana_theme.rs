@@ -2350,6 +2350,7 @@ pub(crate) mod tests {
             active:    Some("base.theme.css".to_owned()),
             quick_css: String::new(),
             settings:  std::collections::BTreeMap::new(),
+            looks:     std::collections::BTreeMap::new(),
          },
       )
       .expect("save initial config");
@@ -2396,6 +2397,7 @@ pub(crate) mod tests {
          active:    Some("base.theme.css".to_owned()),
          quick_css: String::new(),
          settings:  std::collections::BTreeMap::new(),
+         looks:     std::collections::BTreeMap::new(),
       };
       save_config(&tmp.join("themes.json"), &config).expect("save config");
 

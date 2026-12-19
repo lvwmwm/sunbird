@@ -312,6 +312,17 @@ fn plugin_tile(
    result
 }
 
+/// A round icon button, for a card's settings shortcut.
+pub fn icon_button(icon: &str, label: &str, press: Press) -> Tree {
+   let mut button = badge(template_color(SURFACE), Color::Text.argb(), 34.0, icon);
+   button.set(prop!("haptic"), Some(Value::Bool(true)));
+   button.press = Some(press);
+   button.set(Prop::ON, Some(Value::Arr(vec![text("press")])));
+   button.set(Prop::ROLE, Some(text("button")));
+   button.set(Prop::ACCESSIBILITY_LABEL, Some(text(label)));
+   button
+}
+
 /// The Updater page: Sunbird's and Discord's updates, and the channel switch.
 pub fn updater_sections() -> Vec<Tree> {
    let mut sections = updates_section().into_iter().collect::<Vec<_>>();
