@@ -48,7 +48,7 @@ pub fn sections() -> Vec<Tree> {
    let card = match discord_update::state() {
       State::Current => {
          card(vec![heading(
-            badge(Role::Positive.argb(), 52.0, "\u{2713}"),
+            badge(Role::Positive.argb(), 0xFFFF_FFFF, 52.0, "\u{2713}"),
             "Discord is up to date",
             &installed,
             None,
@@ -63,7 +63,7 @@ pub fn sections() -> Vec<Tree> {
       } => {
          let mut kids = vec![
             heading(
-               badge(Color::Error.argb(), 52.0, "!"),
+               badge(Color::Error.argb(), 0xFFFF_FFFF, 52.0, "!"),
                "Update failed",
                &format!("Discord {}", build.version_name),
                None,
@@ -77,7 +77,7 @@ pub fn sections() -> Vec<Tree> {
       State::Handed(build) => {
          card(vec![
             heading(
-               badge(Role::Positive.argb(), 52.0, "\u{2713}"),
+               badge(Role::Positive.argb(), 0xFFFF_FFFF, 52.0, "\u{2713}"),
                "Ready to install",
                &format!("Discord {}", build.version_name),
                None,
@@ -103,7 +103,7 @@ fn offer(build: &Build, installed: &str) -> Tree {
    };
    card(vec![
       heading(
-         badge(Role::Brand.argb(), 52.0, ICON_RELOAD),
+         badge(Role::Brand.argb(), Role::OnBrand.argb(), 52.0, ICON_RELOAD),
          &format!("Discord {}", build.version_name),
          &subtitle,
          None,
@@ -142,7 +142,7 @@ fn running(build: &Build, progress: &Progress, installed: &str) -> Tree {
    });
    card(vec![
       heading(
-         badge(Role::Brand.argb(), 52.0, ICON_RELOAD),
+         badge(Role::Brand.argb(), Role::OnBrand.argb(), 52.0, ICON_RELOAD),
          "Updating Discord",
          &versions,
          Some(label(
@@ -204,7 +204,7 @@ fn steps(progress: &Progress, failed: bool) -> Tree {
          } else {
             (0.5, "working\u{2026}".to_owned(), Role::Brand.argb())
          };
-         let state_color = if color == Role::Brand.argb() {
+         let state_color = if index == progress.at && !failed {
             Color::Muted.argb()
          } else {
             color

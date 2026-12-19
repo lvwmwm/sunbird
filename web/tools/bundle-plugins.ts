@@ -22,6 +22,7 @@ const out = dev ? `${args[1]}/` : fileURLToPath(new URL('../plugins/', import.me
 const only = dev ? args.slice(2) : [];
 interface Listed {
   name: string;
+  version?: string;
   description: string;
   warning?: string;
   platform?: Phoenix.Manifest['platform'];
@@ -107,6 +108,7 @@ for (const name of readdirSync(`${root}plugins`).sort()) {
   index.push({
     name,
     description: manifest.description,
+    version: manifest.version,
     platform: manifest.platform,
     ...(manifest.warning ? { warning: manifest.warning } : {}),
   });
@@ -138,6 +140,7 @@ for (const line of manifests.split('\n').filter(Boolean)) {
   index.push({
     name,
     description: manifest.description,
+    version: manifest.version,
     platform: manifest.platform,
     ...(manifest.warning ? { warning: manifest.warning } : {}),
     format: 'wasm',

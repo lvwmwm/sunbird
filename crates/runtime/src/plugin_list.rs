@@ -1,8 +1,9 @@
-//! `sunbird-plugins.json`, a list of plugins to share or carry over.
+//! Searching plugin lists and sharing installed plugins through
+//! `sunbird-plugins.json`.
 //!
-//! It names each plugin an install has, whether it is on, and the settings
-//! the user changed. The site reads the same file to preselect the plugins it
-//! bundles.
+//! The file names each plugin an install has, whether it is on, and the
+//! settings the user changed. The site reads the same file to preselect the
+//! plugins it bundles.
 
 use std::{
    collections::BTreeMap,
@@ -22,6 +23,20 @@ use crate::{
    ShortcutSpec,
    update::Catalog,
 };
+
+/// Whether every word of `query` is in `name` or `description`, ignoring case
+/// and the dashes in plugin names, so "message logger" and "messagelogger"
+/// both find `message-logger`.
+#[must_use]
+pub fn matches_query(name: &str, description: Option<&str>, query: &str) -> bool {
+   let fold = |text: &str| text.to_lowercase().replace(['-', '_'], " ");
+   let name = fold(name);
+   let compact = name.replace(' ', "");
+   let text = format!("{name} {}", description.map_or_else(String::new, fold));
+   fold(query)
+      .split_whitespace()
+      .all(|word| text.contains(word) || compact.contains(word))
+}
 
 /// The format version this build writes and reads.
 const VERSION: u32 = 1;
@@ -307,6 +322,34 @@ mod tests {
       PluginState,
       Setting,
    };
+
+   #[test]
+   fn search_ignores_dashes_and_word_order() {
+      let desc = Some("Keeps deleted messages and edit history");
+      for query in [
+         "message logger",
+         "messagelogger",
+         "Message-Logger",
+         "MESSAGE_LOGGER",
+         "logger",
+         "edit deleted",
+         "messagelogger history",
+         "  ",
+      ] {
+         assert!(matches_query("message-logger", desc, query), "{query}");
+      }
+      assert!(!matches_query("message-logger", desc, "typing"));
+      assert!(!matches_query("message-logger", desc, "message-loggers"));
+      assert!(!matches_query("message-logger", None, "edit"));
+      for query in [
+         "no blocked",
+         "noblocked",
+         "blocked messages",
+         "No Blocked Messages",
+      ] {
+         assert!(matches_query("no_blocked_messages", None, query), "{query}");
+      }
+   }
 
    fn setting(key: &str, control: Control) -> Setting {
       Setting {

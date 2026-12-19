@@ -130,7 +130,7 @@ pub fn label(value: &str, size: f64, weight: i32, color: i64) -> Tree {
 }
 
 /// A round `color` badge holding `icon` (a `res://` image) or a glyph.
-pub fn badge(color: i64, size: f64, icon: &str) -> Tree {
+pub fn badge(color: i64, foreground: i64, size: f64, icon: &str) -> Tree {
    let inner = if icon.starts_with("res://") {
       node(
          ViewKind::Image,
@@ -138,13 +138,13 @@ pub fn badge(color: i64, size: f64, icon: &str) -> Tree {
             (Prop::URI, text(icon)),
             (prop!("width"), Value::F64(size * 0.55)),
             (Prop::HEIGHT, Value::F64(size * 0.55)),
-            (Prop::TINT, Value::I64(Role::OnBrand.argb())),
+            (Prop::TINT, Value::I64(foreground)),
             (prop!("scale"), Value::Str("fit".to_owned())),
          ],
          Vec::new(),
       )
    } else {
-      label(icon, size * 0.45, 700, Role::OnBrand.argb())
+      label(icon, size * 0.45, 700, foreground)
    };
    node(
       ViewKind::View,
@@ -181,7 +181,8 @@ pub fn button(text_value: &str, press: Press) -> Tree {
          (Prop::HEIGHT, Value::F64(48.0)),
          (Prop::RADIUS, Value::F64(10.0)),
       ],
-      label(text_value, 16.0, 700, Role::OnBrand.argb()),
+      16.0,
+      false,
       text_value,
       press,
    )
@@ -189,19 +190,30 @@ pub fn button(text_value: &str, press: Press) -> Tree {
 
 /// A small rounded button for the end of a row.
 pub fn pill(text_value: &str, press: Press) -> Tree {
+   small_button(text_value, press, false)
+}
+
+pub fn small_button(text_value: &str, press: Press, critical: bool) -> Tree {
    pressable(
       vec![
          (Prop::HEIGHT, Value::F64(34.0)),
          (Prop::RADIUS, Value::F64(17.0)),
          (Prop::PADDING, Value::Rect([16.0, 0.0, 16.0, 0.0])),
       ],
-      label(text_value, 14.0, 700, Role::OnBrand.argb()),
+      14.0,
+      critical,
       text_value,
       press,
    )
 }
 
-fn pressable(mut props: Props, content: Tree, name: &str, press: Press) -> Tree {
+fn pressable(mut props: Props, size: f64, critical: bool, name: &str, press: Press) -> Tree {
+   let (fill, active, foreground) = if critical {
+      (Role::Danger, Role::DangerActive, Role::OnDanger)
+   } else {
+      (Role::Brand, Role::BrandActive, Role::OnBrand)
+   };
+   let content = label(name, size, 700, foreground.argb());
    let on = templates()
       .button_row
       .props
@@ -212,11 +224,8 @@ fn pressable(mut props: Props, content: Tree, name: &str, press: Press) -> Tree 
          |(_, value)| value.clone(),
       );
    props.extend([
-      (prop!("background"), Value::I64(Role::Brand.argb())),
-      (
-         prop!("activeBackground"),
-         Value::I64(Role::BrandActive.argb()),
-      ),
+      (prop!("background"), Value::I64(fill.argb())),
+      (prop!("activeBackground"), Value::I64(active.argb())),
       (prop!("align"), Value::Str("center".to_owned())),
       (prop!("justify"), Value::Str("center".to_owned())),
       (Prop::ROLE, text("button")),
@@ -295,6 +304,7 @@ pub fn fixed(mut tree: Tree, width: f64) -> Tree {
 
 pub const fn node(kind: ViewKind, props: Props, kids: Vec<Tree>) -> Tree {
    Tree {
+      filter: None,
       id: 0,
       kind,
       props,

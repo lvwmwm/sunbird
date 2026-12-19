@@ -1,4 +1,4 @@
-//! The main page, with its update and debug sections, and the install page.
+//! General, Plugins, Plugin Catalog and Updater pages.
 
 use phoenix_runtime::{
    PluginInfo,
@@ -21,7 +21,6 @@ use phoenix_wire::Value;
 use crate::settings::{
    Field,
    ICON_CHECK,
-   ICON_CONSOLE,
    ICON_EXPORT,
    ICON_FILE,
    ICON_PLUGIN,
@@ -29,11 +28,14 @@ use crate::settings::{
    ICON_SEARCH,
    ICON_SETTINGS,
    ICON_UNINSTALL,
+   Import,
    Press,
+   Search,
    cards::{
       SURFACE,
       badge,
       bar,
+      button,
       card,
       column,
       divider,
@@ -43,6 +45,7 @@ use crate::settings::{
       line,
       pill,
       row,
+      small_button,
    },
    rows::{
       InputKind,
@@ -59,6 +62,7 @@ use crate::settings::{
       template_color,
    },
    tree::{
+      Filter,
       Tree,
       text,
    },
@@ -87,160 +91,225 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
    ]
 }
 
-/// The Plugins page: search, then a card per plugin.
-pub fn plugins_sections(plugins: &[PluginInfo], query: &str) -> Vec<Tree> {
-   let mut sections = vec![search_section(
-      Field::PluginSearch,
-      query,
-      "Search plugins",
-      None,
-   )];
-   if plugins.is_empty() {
-      sections.push(section("Plugins", vec![button_row(
-         "No plugins found",
-         ICON_PLUGIN,
-         None,
-         false,
-      )]));
-   } else {
-      sections.extend(
-         plugins
-            .iter()
-            .enumerate()
-            .map(|(index, plugin)| plugin_card(index, plugin, query)),
-      );
-   }
+pub fn plugins_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+   let mut sections = vec![search_section(Search::Plugins)];
+   sections.extend(
+      plugins
+         .iter()
+         .enumerate()
+         .map(|(index, plugin)| plugin_card(index, plugin)),
+   );
+   sections.push(empty_results("No plugins found", ICON_SEARCH));
    sections
 }
 
-/// A search box and `extra` when a page has more controls.
-fn search_section(
-   field: Field,
-   query: &str,
-   placeholder: &str,
-   extra: Option<Tree>,
-) -> Tree {
-   let mut rows = vec![text_field(
-      field,
-      Some(ICON_SEARCH),
-      placeholder,
-      query,
-      InputKind::Text,
-   )];
-   rows.extend(extra);
-   section("", rows)
-}
+const ICON_LINK: &str = "res://ic_mana_link_plus";
 
-/// Names Phoenix's own haptic to play when `tree` is pressed.
-fn haptic(mut tree: Tree) -> Tree {
-   tree.set(prop!("haptic"), Some(Value::Bool(true)));
-   tree
-}
+impl Import {
+   pub const fn title(self) -> &'static str {
+      match self {
+         Self::Plugin => "Install from a link",
+         Self::Theme => "Import a theme",
+         Self::Repositories => "Repositories",
+      }
+   }
 
-/// Whether `query` appears in `name` or `description`, ignoring case.
-fn matches(query: &str, name: &str, description: Option<&str>) -> bool {
-   let query = query.trim().to_lowercase();
-   query.is_empty()
-      || name.to_lowercase().contains(&query)
-      || description.unwrap_or("").to_lowercase().contains(&query)
-}
-
-/// A plugin's card: its icon and name over the state line, its native switch,
-/// and the description. Its settings button opens the plugin's page.
-fn plugin_card(index: usize, plugin: &PluginInfo, query: &str) -> Tree {
-   // Cards stay in the tree, hidden when filtered out, so typing in the
-   // search box patches props instead of rebuilding the page and losing the
-   // box's focus.
-   let shown = matches(query, &plugin.name, plugin.header.description.as_deref());
-   let supported = plugin.state.supported();
-   let subtitle = plugin
-      .state
-      .error()
-      .map(|error| format!("Failed: {error}"))
-      .or_else(|| {
-         plugin
-            .header
-            .author
-            .as_ref()
-            .map(|author| format!("by {author}"))
-      })
-      .unwrap_or_default();
-   let trailing = supported.then(|| {
-      let mut switch = switch_widget(plugin.state.is_on(), Press::Toggle(index));
-      switch.set(prop!("accessibilityHidden"), Some(Value::Bool(false)));
-      switch.set(
-         prop!("accessibilityLabel"),
-         Some(text(&format!("Toggle {}", plugin.name))),
-      );
-      let mut controls = row(6.0, vec![
-         icon_button(
-            ICON_SETTINGS,
-            &format!("{} settings", plugin.name),
-            Press::OpenPlugin(index),
-         ),
-         switch,
-      ]);
-      // Sizes to its controls inside the heading instead of filling it.
-      controls.set(prop!("width"), None);
-      controls
-   });
-   let mut kids = vec![plugin_heading(
-      badge(
-         if supported {
-            Role::Brand.argb()
-         } else {
-            Color::Muted.argb()
+   pub fn sections(self, status: Option<&(String, i64)>) -> Vec<Tree> {
+      let (field, hint, action) = match self {
+         Self::Plugin => (Field::Install, "https://example.com/plugin.js", "Install"),
+         Self::Theme => (Field::ThemeUrl, "https://.../name.theme.css", "Import"),
+         Self::Repositories => {
+            (
+               Field::Repository,
+               "owner/repo or an https:// index URL",
+               "Add repository",
+            )
          },
-         40.0,
-         ICON_PLUGIN,
-      ),
+      };
+      let mut form = vec![text_field(
+         field,
+         Some(ICON_LINK),
+         hint,
+         "",
+         InputKind::Text,
+      )];
+      if self == Self::Repositories {
+         form.push(line(
+            "Sunbird does not review plugins from repositories. Add only those of people you \
+             trust.",
+            Color::Muted.argb(),
+         ));
+      }
+      form.push(button(action, Press::Submit(field)));
+      let mut sections = vec![column(12.0, form)];
+      if self == Self::Theme {
+         sections.push(section("", vec![button_row(
+            "Import a file",
+            ICON_FILE,
+            Some(Press::PickTheme),
+            false,
+         )]));
+      }
+      if let Some((message, color)) = status {
+         sections.push(line(message, *color));
+      }
+      if self == Self::Repositories {
+         for (at, repo) in repos::list().iter().enumerate() {
+            let mut rows = Vec::new();
+            match &repo.state {
+               Fetch::Failed(err) => {
+                  rows.push(load_failed(err));
+                  rows.push(button_row(
+                     "Try again",
+                     ICON_RELOAD,
+                     Some(Press::RefetchRepos),
+                     false,
+                  ));
+               },
+               Fetch::Unfetched | Fetch::Loading => {
+                  rows.push(line("Loading the plugin list...", Color::Muted.argb()));
+               },
+               Fetch::Loaded(_) => {},
+            }
+            rows.push(button_row(
+               "Remove repository",
+               ICON_UNINSTALL,
+               Some(Press::RemoveRepo(at)),
+               false,
+            ));
+            sections.push(section(&repo.label(), rows));
+         }
+      }
+      sections
+   }
+}
+
+pub(super) fn search_section(search: Search) -> Tree {
+   let hint = if search == Search::Themes {
+      "Search themes"
+   } else {
+      "Search plugins"
+   };
+   section("", vec![text_field(
+      Field::Search(search),
+      Some(ICON_SEARCH),
+      hint,
+      "",
+      InputKind::Text,
+   )])
+}
+
+pub(super) fn empty_results(title: &str, icon: &str) -> Tree {
+   let mut empty = section("", vec![button_row(title, icon, None, false)]);
+   empty.filter = Some(Filter::Empty);
+   empty
+}
+
+fn plugin_card(index: usize, plugin: &PluginInfo) -> Tree {
+   let supported = plugin.state.supported();
+   let subtitle = if !supported {
+      "Unsupported".to_owned()
+   } else if let Some(error) = plugin.state.error() {
+      format!("Failed: {error}")
+   } else {
+      plugin
+         .header
+         .author
+         .as_ref()
+         .map_or_default(|author| format!("by {author}"))
+   };
+   let label = format!("{} settings", plugin.name);
+   let mut button = badge(
+      template_color(SURFACE),
+      Color::Text.argb(),
+      36.0,
+      ICON_SETTINGS,
+   );
+   button.press = Some(Press::OpenPlugin(index));
+   button.set(Prop::ON, Some(Value::Arr(vec![text("press")])));
+   button.set(Prop::ROLE, Some(text("button")));
+   button.set(Prop::ACCESSIBILITY_LABEL, Some(text(&label)));
+   button.set(
+      Prop::ACCESSIBILITY_ID,
+      Some(text(&format!("phoenix-{label}"))),
+   );
+   let mut controls = row(6.0, vec![button]);
+   controls.set(prop!("width"), None);
+   if supported {
+      controls.kids.extend(switch_widget(
+         plugin.state.is_on(),
+         Press::Toggle(index),
+         &format!("Toggle {}", plugin.name),
+      ));
+   }
+   let mut tile = plugin_tile(
       &plugin.name,
       plugin.header.version.as_deref(),
+      plugin.header.description.as_deref().unwrap_or_default(),
       &subtitle,
-      trailing,
-   )];
-   if let Some(description) = &plugin.header.description {
-      kids.push(line(description, Color::Muted.argb()));
-   }
-   let mut card = card(kids);
-   card.set(prop!("hidden"), Some(Value::Bool(!shown)));
-   card
+      supported,
+      Some(controls),
+      None,
+   );
+   // Like a switch row, the nested track consumes its own press. Even a
+   // plugin without controls has a page for status, permissions and removal.
+   tile.press = Some(Press::OpenPlugin(index));
+   tile.set(Prop::ON, Some(Value::Arr(vec![text("press")])));
+   tile.set(
+      Prop::ACCESSIBILITY_ID,
+      Some(text(&format!("phoenix-{} card", plugin.name))),
+   );
+   tile
 }
 
-/// A plugin's badge, its name and version, the line under them, and what
-/// trails them.
-fn plugin_heading(
-   badge: Tree,
+fn plugin_tile(
    name: &str,
    version: Option<&str>,
+   description: &str,
    subtitle: &str,
+   supported: bool,
    trailing: Option<Tree>,
+   warning: Option<&str>,
 ) -> Tree {
-   let mut title = row(6.0, vec![label(name, 17.0, 700, Color::Text.argb())]);
-   // Hugs the name and version.
-   title.set(prop!("width"), None);
-   if let Some(version) = version {
-      title
-         .kids
-         .push(label(&format!("v{version}"), 12.0, 500, Color::Muted.argb()));
+   let icon = if supported {
+      badge(Role::Brand.argb(), Role::OnBrand.argb(), 36.0, ICON_PLUGIN)
+   } else {
+      badge(Color::Muted.argb(), 0xFFFF_FFFF, 36.0, ICON_PLUGIN)
+   };
+   let mut title = label(name, 16.0, 700, Color::Text.argb());
+   if let Some(version) = version.filter(|version| !version.is_empty()) {
+      // One wrapping text node keeps long names out of the controls on narrow
+      // screens.
+      let suffix = format!("  v{}", version.trim_start_matches('v'));
+      title.set(Prop::TEXT, Some(text(&format!("{name}{suffix}"))));
+      title.set(
+         prop!("spans"),
+         Some(Value::Arr(vec![
+            super::tree::span(name, Color::Text.argb()),
+            Value::Obj(vec![
+               (Prop::TEXT.key(), text(&suffix)),
+               (Prop::COLOR.key(), Value::I64(Color::Muted.argb())),
+               (Prop::FONT_SIZE.key(), Value::F64(12.0)),
+            ]),
+         ])),
+      );
    }
    let mut lines = vec![title];
    if !subtitle.is_empty() {
       lines.push(label(subtitle, 14.0, 400, Color::Muted.argb()));
    }
-   let mut kids = vec![badge, grow(column(2.0, lines))];
-   kids.extend(trailing);
-   row(14.0, kids)
-}
-
-/// A round icon button, for a card's settings shortcut.
-fn icon_button(icon: &str, label: &str, press: Press) -> Tree {
-   let mut button = haptic(badge(template_color(SURFACE), 34.0, icon));
-   button.press = Some(press);
-   button.set(Prop::ON, Some(Value::Arr(vec![text("press")])));
-   button.set(Prop::ROLE, Some(text("button")));
-   button.set(Prop::ACCESSIBILITY_LABEL, Some(text(label)));
-   button
+   let mut header = vec![icon, grow(column(2.0, lines))];
+   header.extend(trailing);
+   let mut kids = vec![row(10.0, header)];
+   if !description.is_empty() {
+      kids.push(line(description, Color::Muted.argb()));
+   }
+   if let Some(warning) = warning {
+      kids.push(line(&format!("\u{26A0} {warning}"), Color::Warn.argb()));
+   }
+   let mut result = card(kids);
+   result.filter = Some(Filter::Card(name.into(), description.into()));
+   result
 }
 
 /// The Updater page: Sunbird's and Discord's updates, and the channel switch.
@@ -250,7 +319,7 @@ pub fn updater_sections() -> Vec<Tree> {
       "Check for updates",
       ICON_RELOAD,
       Some(Press::CheckUpdates),
-      true,
+      false,
    )]));
    sections.extend(channel_section());
    sections
@@ -284,7 +353,7 @@ fn sunbird_item() -> Option<Tree> {
       let status = status?;
       return Some(column(12.0, vec![
          heading(
-            badge(Color::Muted.argb(), 44.0, ICON_RELOAD),
+            badge(Color::Muted.argb(), 0xFFFF_FFFF, 44.0, ICON_RELOAD),
             "Sunbird",
             phoenix_runtime::update::VERSION,
             None,
@@ -318,7 +387,7 @@ fn sunbird_item() -> Option<Tree> {
       pill("Update", Press::ApplyUpdate)
    };
    let mut kids = vec![heading(
-      badge(Role::Positive.argb(), 44.0, ICON_RELOAD),
+      badge(Role::Positive.argb(), 0xFFFF_FFFF, 44.0, ICON_RELOAD),
       &title,
       &subtitle,
       Some(trailing),
@@ -440,7 +509,7 @@ fn discord_item() -> Option<Tree> {
          },
       };
       let mut kids = vec![heading(
-         badge(Role::Brand.argb(), 44.0, ICON_RELOAD),
+         badge(Role::Brand.argb(), Role::OnBrand.argb(), 44.0, ICON_RELOAD),
          &title,
          &subtitle,
          Some(pill(pill_text, Press::OpenDiscordUpdate)),
@@ -458,8 +527,8 @@ fn discord_item() -> Option<Tree> {
 fn listed_sections(
    plugins: &[PluginInfo],
    installing: &[String],
-   query: &str,
    hide_installed: bool,
+   sources: &repos::Sources,
 ) -> Vec<Tree> {
    let listed = match phoenix_runtime::update::catalog() {
       Catalog::Unfetched | Catalog::Loading => {
@@ -475,85 +544,53 @@ fn listed_sections(
       },
       Catalog::Loaded(listed) => listed,
    };
-   // Each card is its own section, so the page spaces them apart.
    let mut sections = vec![section("From Sunbird", Vec::new())];
-   // A row keeps its index in the catalog, which its press names it by.
-   let mut shown = 0;
-   for (index, plugin) in listed.iter().enumerate() {
-      let present = plugins.iter().any(|other| other.name == plugin.name);
-      let row_shown = matches(query, &plugin.name, Some(plugin.description.as_str()))
-         && !(hide_installed && present);
-      if row_shown {
-         shown += 1;
-      }
-      let mut row = plugin_row(plugin, plugins, installing, true, Press::Listed(index));
-      row.set(prop!("hidden"), Some(Value::Bool(!row_shown)));
-      sections.push(row);
-   }
-   let mut empty = button_row("Every listed plugin is installed", ICON_CHECK, None, false);
-   empty.set(
-      prop!("hidden"),
-      Some(Value::Bool(!(hide_installed && shown == 0))),
-   );
-   sections.push(section("", vec![empty]));
+   sections.extend(catalog_cards(
+      &listed,
+      plugins,
+      installing,
+      hide_installed,
+      sources,
+      None,
+   ));
    sections
 }
 
-/// Each repository's plugins as cards under its name, over a row that removes
-/// it.
-fn repo_sections(
+fn catalog_cards(
+   listed: &[Listed],
    plugins: &[PluginInfo],
    installing: &[String],
-   query: &str,
+   hide_installed: bool,
+   sources: &repos::Sources,
+   repo: Option<usize>,
 ) -> Vec<Tree> {
-   let sources = repos::sources();
-   let mut sections = Vec::new();
-   for (at, repo) in repos::list().iter().enumerate() {
-      sections.push(section(&repo.label(), Vec::new()));
-      match &repo.state {
-         Fetch::Unfetched | Fetch::Loading => {
-            sections.push(section("", vec![button_row(
-               "Loading the plugin list...",
-               ICON_PLUGIN,
-               None,
-               false,
-            )]));
-         },
-         Fetch::Failed(err) => {
-            sections.push(section("", vec![load_failed(err)]));
-            sections.push(section("", vec![button_row(
-               "Try again",
-               ICON_RELOAD,
-               Some(Press::RefetchRepos),
-               false,
-            )]));
-         },
-         Fetch::Loaded(listed) => {
-            for (index, plugin) in listed.iter().enumerate() {
-               // A copy from the site or another repository is not this
-               // one's to uninstall.
-               let ours = sources.get(&plugin.name) == Some(&repo.url);
-               let row_shown = matches(query, &plugin.name, Some(plugin.description.as_str()));
-               let mut row = plugin_row(
-                  plugin,
-                  plugins,
-                  installing,
-                  ours,
-                  Press::RepoListed(at, index),
-               );
-               row.set(prop!("hidden"), Some(Value::Bool(!row_shown)));
-               sections.push(row);
-            }
-         },
+   let mut cards = Vec::new();
+   let mut skipped_installed = false;
+   for (index, plugin) in listed.iter().enumerate() {
+      let present = plugins.iter().find(|other| other.name == plugin.name);
+      let supported =
+         plugin.platform.catalog_candidate() && present.is_none_or(|other| other.state.supported());
+      if cfg!(target_os = "android") && !supported {
+         continue;
       }
-      sections.push(section("", vec![button_row(
-         "Remove repository",
-         ICON_UNINSTALL,
-         Some(Press::RemoveRepo(at)),
-         false,
-      )]));
+      if hide_installed && present.is_some() {
+         skipped_installed = true;
+         continue;
+      }
+      // The same name can appear in multiple sources. Only the source the
+      // copy came from can offer to uninstall it.
+      let ours = sources.get(&plugin.name) == plugin.repo.as_ref();
+      let press = repo.map_or(Press::Listed(index), |at| Press::RepoListed(at, index));
+      cards.push(plugin_row(
+         plugin, present, installing, ours, supported, press,
+      ));
    }
-   sections
+   cards.push(if skipped_installed && cards.is_empty() {
+      empty_results("Every listed plugin is installed", ICON_CHECK)
+   } else {
+      empty_results("No plugins found", ICON_SEARCH)
+   });
+   cards
 }
 
 fn load_failed(err: &str) -> Tree {
@@ -563,78 +600,44 @@ fn load_failed(err: &str) -> Tree {
    )
 }
 
-/// Whether the client can run `plugin`, given what is installed.
-fn supported(plugin: &Listed, plugins: &[PluginInfo]) -> bool {
-   plugin.platform.supported()
-      && plugins
-         .iter()
-         .find(|other| other.name == plugin.name)
-         .is_none_or(|other| other.state.supported())
-}
-
-/// A listed plugin as a plugin card, with its Install button or, when the
-/// downloaded copy is `ours`, Uninstall.
 fn plugin_row(
    plugin: &Listed,
-   plugins: &[PluginInfo],
+   present: Option<&PluginInfo>,
    installing: &[String],
    ours: bool,
+   supported: bool,
    press: Press,
 ) -> Tree {
-   let present = plugins.iter().find(|other| other.name == plugin.name);
-   let supported = supported(plugin, plugins);
    let installing = installing.contains(&plugin.name);
    let subtitle = if !supported {
       "Unsupported"
    } else if installing {
       "Installing..."
+   } else if present.is_some() {
+      "Installed"
    } else {
       ""
    };
-   let trailing = if !supported || installing {
-      None
-   } else {
-      match present {
-         None => Some(haptic(pill("Install", press))),
-         Some(other) if other.installed && ours => {
-            let mut button = pill("Uninstall", press);
-            button.set(prop!("background"), Some(Value::I64(Role::Danger.argb())));
-            button.set(
-               prop!("activeBackground"),
-               Some(Value::I64(Role::DangerActive.argb())),
-            );
-            Some(haptic(button))
-         },
-         Some(_) => None,
-      }
+   let trailing = match present {
+      None if supported && !installing => Some(pill("Install", press)),
+      Some(other) if other.installed && ours && !installing => {
+         Some(small_button("Uninstall", press, true))
+      },
+      _ => None,
    };
-   let mut kids = vec![plugin_heading(
-      badge(
-         if supported {
-            Role::Brand.argb()
-         } else {
-            Color::Muted.argb()
-         },
-         40.0,
-         ICON_PLUGIN,
-      ),
+   plugin_tile(
       &plugin.name,
-      None,
+      plugin.version.as_deref(),
+      &plugin.description,
       subtitle,
+      supported,
       trailing,
-   )];
-   if !plugin.description.is_empty() {
-      kids.push(line(&plugin.description, Color::Muted.argb()));
-   }
-   if let Some(warning) = &plugin.warning {
-      kids.push(line(&format!("\u{26A0} {warning}"), Color::Warn.argb()));
-   }
-   card(kids)
+      plugin.warning.as_deref(),
+   )
 }
 
 fn debug_section() -> Tree {
    let debug_rows = vec![
-      button_row("Console", ICON_CONSOLE, Some(Press::OpenConsole), true),
       switch_row(
          None,
          "Staff unlock",
@@ -662,74 +665,87 @@ fn debug_section() -> Tree {
    section("Debug", debug_rows)
 }
 
-/// The catalog under its search and hide-installed controls, then the URL and
-/// file installs, and the outcome of the last install.
+fn install_controls(repositories: usize) -> Tree {
+   let list_button = |title, icon, press| {
+      let mut group = Tree::from_template(&templates().group);
+      group.kids.push(button_row(title, icon, Some(press), false));
+      grow(group)
+   };
+   column(6.0, vec![
+      section("", vec![
+         button_row(
+            Import::Plugin.title(),
+            ICON_LINK,
+            Some(Press::OpenImport(Import::Plugin)),
+            true,
+         ),
+         button_row(
+            "Install a .js or .wasm file",
+            ICON_FILE,
+            Some(Press::PickFile),
+            false,
+         ),
+         button_row(
+            &format!("{} ({repositories})", Import::Repositories.title()),
+            ICON_PLUGIN,
+            Some(Press::OpenImport(Import::Repositories)),
+            true,
+         ),
+      ]),
+      row(6.0, vec![
+         list_button("Copy list", ICON_EXPORT, Press::ExportList),
+         list_button("Import list", ICON_FILE, Press::ImportList),
+      ]),
+   ])
+}
+
 pub fn install_sections(
    status: Option<&(String, i64)>,
    plugins: &[PluginInfo],
    installing: &[String],
-   query: &str,
    hide_installed: bool,
 ) -> Vec<Tree> {
-   let mut sections = vec![search_section(
-      Field::CatalogSearch,
-      query,
-      "Search plugins",
-      Some(switch_row(
+   let added = repos::list();
+   let mut sections = vec![
+      install_controls(added.len()),
+      search_section(Search::Catalog),
+      section("", vec![switch_row(
          None,
          "Hide installed plugins",
          None,
          hide_installed,
          Press::ToggleHideInstalled,
          Press::ToggleHideInstalled,
-      )),
-   )];
-   sections.extend(listed_sections(plugins, installing, query, hide_installed));
-   sections.extend([
-      section("From a URL", vec![text_field(
-         Field::Install,
-         Some(ICON_PLUGIN),
-         "https://example.com/plugin.js",
-         "",
-         InputKind::Text,
       )]),
-      section("From a file", vec![button_row(
-         "Choose a .js or .wasm file",
-         ICON_FILE,
-         Some(Press::PickFile),
-         false,
-      )]),
-      section("Plugin list", vec![
-         button_row(
-            "Copy your plugin list",
-            ICON_EXPORT,
-            Some(Press::ExportList),
-            false,
-         ),
-         button_row(
-            "Import a sunbird-plugins.json",
-            ICON_FILE,
-            Some(Press::ImportList),
-            false,
-         ),
-      ]),
-   ]);
+   ];
    if let Some((message, color)) = status {
-      sections.push(section("", vec![line(message, *color)]));
+      sections.push(line(message, *color));
    }
-   sections.push(section("From a repository", vec![
-      text_field(
-         Field::Repository,
-         Some(ICON_PLUGIN),
-         "owner/repo or an https:// index URL",
-         "",
-         InputKind::Text,
-      ),
-      line(
-         "Sunbird does not review plugins from repositories. Add only those of people you trust.",
-         Color::Muted.argb(),
-      ),
-   ]));
-   sections.extend(repo_sections(plugins, installing, query));
+   let sources = repos::sources();
+   sections.extend(listed_sections(
+      plugins,
+      installing,
+      hide_installed,
+      &sources,
+   ));
+   for (at, repo) in added.iter().enumerate() {
+      sections.push(section(&repo.label(), Vec::new()));
+      match &repo.state {
+         Fetch::Unfetched | Fetch::Loading => {
+            sections.push(line("Loading the plugin list...", Color::Muted.argb()));
+         },
+         Fetch::Failed(err) => sections.push(load_failed(err)),
+         Fetch::Loaded(listed) => {
+            sections.extend(catalog_cards(
+               listed,
+               plugins,
+               installing,
+               hide_installed,
+               &sources,
+               Some(at),
+            ));
+         },
+      }
+   }
    sections
 }

@@ -239,45 +239,35 @@ pub enum Role {
    OnBrand,
    Danger,
    DangerActive,
+   OnDanger,
    Positive,
 }
 
 impl Role {
-   const fn slot(self) -> &'static str {
-      match self {
-         Self::Brand => "control_primary_background_default",
-         Self::BrandActive => "control_primary_background_active",
-         Self::OnBrand => "control_primary_text_default",
-         Self::Danger => "control_critical_primary_background_default",
-         Self::DangerActive => "control_critical_primary_background_active",
-         Self::Positive => "status_positive",
-      }
-   }
-
-   /// ARGB for the theme showing, or the matching text color when this build
-   /// cannot be themed.
    pub fn argb(self) -> i64 {
-      let fallback = match self {
-         Self::Brand | Self::BrandActive => Color::Accent,
-         Self::OnBrand => Color::Text,
-         Self::Danger | Self::DangerActive => Color::Error,
-         Self::Positive => Color::String,
+      let (name, stock) = match self {
+         Self::Brand => ("control_primary_background_default", 0xFF58_65F2),
+         Self::BrandActive => ("control_primary_background_active", 0xFF3A_48A3),
+         Self::OnBrand => ("control_primary_text_default", 0xFFFF_FFFF),
+         Self::Danger => ("control_critical_primary_background_default", 0xFFD2_2D39),
+         Self::DangerActive => ("control_critical_primary_background_active", 0xFF97_1D28),
+         Self::OnDanger => ("control_critical_primary_text_default", 0xFFFF_FFFF),
+         Self::Positive => ("status_positive", 0xFF23_A55A),
       };
-      crate::themes::painted(self.slot()).map_or_else(|| fallback.argb(), i64::from)
+      i64::from(crate::themes::painted(name).unwrap_or(stock))
    }
 }
 
 /// The slot a captured layout color stands for.
 const fn template_slot(color: u32) -> Option<&'static str> {
    Some(match color {
-      0xFF24_2429 => "background_base_low",
+      0xFF24_2429 => "background_surface_high",
       0x1497_979F => "interactive_background_default",
       0x1F97_979F => "interactive_background_hover",
       0x3397_979F => "interactive_background_selected",
       0xFF8F_9097 | 0xFF96_979E | 0xFFAB_ACB2 => "text_muted",
       0xFFEF_EFF1 => "text_default",
       0xFFFB_FBFB => "text_strong",
-      0xFF58_65F2 => "control_primary_background_default",
       _ => return None,
    })
 }

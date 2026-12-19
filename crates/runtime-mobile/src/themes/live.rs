@@ -211,7 +211,7 @@ pub fn tick(tables: &Tables) {
       && BASE.swap(cell.base, Ordering::AcqRel) != cell.base
    {
       // The Themes page says when the theme has no colors for this base.
-      crate::settings::refresh();
+      crate::settings::repaint();
    }
    if !busy {
       WAKE_ON_RENDER.store(false, Ordering::Release);

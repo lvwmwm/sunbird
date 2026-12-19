@@ -1,5 +1,4 @@
-//! A "Sunbird" row in Discord's Settings that opens phoenix's own
-//! pages.
+//! Sunbird pages in Discord's Settings.
 //!
 //! Phoenix builds its UI as a stream of UI-op batches from Rust to Java. This
 //! module rewrites those batches to splice in nodes built from Phoenix's own
@@ -11,6 +10,7 @@ mod batch;
 mod cards;
 mod code;
 mod console;
+mod haptics;
 mod pages;
 mod plugin;
 mod render;
@@ -44,12 +44,14 @@ use std::{
    thread,
 };
 
+pub use haptics::observe_haptic;
 use phoenix_runtime::PluginInfo;
 use phoenix_ui_mobile::{
    Op,
    Props,
    encode,
 };
+pub use rows::is_radius;
 
 use crate::{
    bridge::{
@@ -70,34 +72,21 @@ use crate::{
    },
 };
 
-pub use rows::is_radius;
-
 const FIRST_ID: i32 = 0x5000_0000;
 /// The host drops motion slots at or above 65536, and Rust counts its own up
 /// from 0, so phoenix takes them downward from the top.
 const SLOT_END: i32 = 1 << 16;
 
-/// iOS and Android name their Phoenix icons differently, so each is picked
-/// per platform. The names were checked against the iOS IPA's asset manifest
-/// where one exists.
-const fn icon(ios: &'static str, android: &'static str) -> &'static str {
-   if cfg!(target_os = "ios") {
-      ios
-   } else {
-      android
-   }
-}
-
-/// The Settings row and the page it opens.
-const TITLE: &str = "Sunbird";
-const ICON_PLUGIN: &str = icon("res://ic_mana_puzzle_piece", "res://ic_mana_puzzle_piece_plus");
+// These are Phoenix asset names, including on Android builds that ship
+// most icons in libapp instead of the density split.
+const ICON_PLUGIN: &str = "res://ic_mana_puzzle_piece";
 pub const ICON_CHECK: &str = "res://ic_mana_checkmark_large";
-const ICON_RELOAD: &str = icon("res://ic_mana_retry", "res://ic_mana_puzzle_piece_retry");
-const ICON_UNINSTALL: &str = icon("res://ic_mana_trash", "res://ic_mana_puzzle_piece_minus");
-const ICON_CONSOLE: &str = icon("res://ic_mana_bug", "res://ic_mana_angle_brackets");
-const ICON_FILE: &str = icon("res://ic_mana_file_up", "res://ic_mana_image_file_up");
-const ICON_THEMES: &str = icon("res://ic_mana_paint_palette", "res://ic_mana_paintbrush_thick");
-const ICON_SETTINGS: &str = icon("res://ic_mana_settings", "res://ic_mana_settings_circle");
+const ICON_RELOAD: &str = "res://ic_mana_retry";
+const ICON_UNINSTALL: &str = "res://ic_mana_trash";
+const ICON_CONSOLE: &str = "res://ic_mana_bug";
+const ICON_FILE: &str = "res://ic_mana_file_up";
+const ICON_THEMES: &str = "res://ic_mana_paint_palette";
+const ICON_SETTINGS: &str = "res://ic_mana_settings";
 const ICON_SEARCH: &str = "res://ic_mana_magnifying_glass";
 const ICON_EXPORT: &str = "res://ic_mana_cloud_upload";
 
@@ -110,6 +99,8 @@ enum Press {
    OpenUpdater,
    OpenConsole,
    OpenInstall,
+   OpenImport(Import),
+   Submit(Field),
    OpenPlugin(usize),
    /// A plugin's code page, and saving what it holds.
    EditCode(usize),
@@ -175,6 +166,7 @@ enum PageKind {
    Updater,
    Console,
    Install,
+   Import(Import),
    Plugin(usize),
    Code(usize),
    DiscordUpdate,
@@ -189,7 +181,7 @@ enum Job {
    NavigateTo(usize),
    /// A text field's contents after an edit.
    Draft(Field, String),
-   Submit(Field),
+   Haptic(Box<str>),
    Log,
    /// The file picker's answer, for a plugin or a theme.
    Picked(crate::picker::Picked),
@@ -200,14 +192,26 @@ enum Job {
    ThemeChanged,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Import {
+   Plugin,
+   Theme,
+   Repositories,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Search {
+   Plugins,
+   Catalog,
+   Themes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Field {
    Eval,
    Install,
    ThemeUrl,
-   /// The Plugins and Plugin Catalog pages' search boxes.
-   PluginSearch,
-   CatalogSearch,
+   Search(Search),
    /// A number or color `@param`, indexed like [`Press::ThemeParam`].
    ThemeParam(usize, usize),
    /// A plugin repository to add.
@@ -225,7 +229,7 @@ enum Slot {
    Log,
 }
 
-/// The "Sunbird" row in the Settings list.
+/// The Sunbird section in the Settings list.
 struct Entry {
    root: i32,
    ids:  Vec<i32>,
@@ -236,7 +240,6 @@ struct Page {
    ids:      Vec<i32>,
    kind:     PageKind,
    content:  i32,
-   sections: Vec<i32>,
    slots:    Vec<(i32, Slot)>,
    /// The built sections, to update in place when a rerender keeps their shape.
    trees:    Vec<Tree>,
@@ -333,14 +336,6 @@ fn settings() -> MutexGuard<'static, Settings> {
    SETTINGS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether Discord's Settings screen is open, where a haptic is a person's
-/// press. Never blocks, so the guest thread can ask.
-pub fn screen_open() -> bool {
-   SETTINGS
-      .try_lock()
-      .is_ok_and(|state| state.screen.is_some())
-}
-
 struct SettingsSink;
 
 impl Sink for SettingsSink {
@@ -362,11 +357,12 @@ pub fn start() {
    }
    bridge::install(Box::new(SettingsSink));
    thread::spawn(move || {
+      let mut haptics = haptics::Haptics::load();
       for job in receiver {
-         act(&job);
+         act(&job, &mut haptics);
          let plugins = matches!(
             job,
-            Job::Press(_) | Job::Submit(_) | Job::Picked(_) | Job::PickedTheme(_) | Job::Refresh
+            Job::Press(_) | Job::Picked(_) | Job::PickedTheme(_) | Job::Refresh
          )
          .then(phoenix_runtime::plugins);
          let ops = {
@@ -389,8 +385,7 @@ pub fn start() {
                      | Field::Install
                      | Field::Repository
                      | Field::ThemeUrl
-                     | Field::PluginSearch
-                     | Field::CatalogSearch
+                     | Field::Search(_)
                      | Field::ThemeParam(..) => true,
                      Field::Setting(index, _) | Field::Code(index) => {
                         old.get(index)
@@ -422,7 +417,7 @@ pub fn start() {
    phoenix_runtime::update::check();
 }
 
-/// Opens the Discord update page on the worker, over the main page.
+/// Opens the Discord update page on the worker, over Updater.
 #[cfg(target_os = "android")]
 fn open_discord_update() {
    if let Some(worker) = WORKER.get() {
@@ -481,6 +476,11 @@ fn plugin_entries() -> Vec<(u64, String, String)> {
       .iter()
       .map(|entry| (entry.id, entry.label.clone(), entry.icon.clone()))
       .collect()
+}
+
+/// A new paint or base changes the entry and navigator shell too.
+pub fn repaint() {
+   send(Job::ThemeChanged);
 }
 
 /// Rebuilds the open pages, for state that changed outside them.
