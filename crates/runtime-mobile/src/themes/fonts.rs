@@ -169,57 +169,80 @@ pub fn install() {
       fn sel_registerName(name: *const c_char) -> Sel;
       fn objc_msgSend();
       fn class_getClassMethod(class: Id, name: Sel) -> *mut c_void;
-      fn method_getImplementation(method: *mut c_void) -> *mut c_void;
       fn method_setImplementation(method: *mut c_void, imp: *mut c_void) -> *mut c_void;
    }
 
-   /// `+[UIFont fontWithName:size:]` as it was before the hook.
-   static ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+   /// `+[UIFont fontWithName:size:]` and `+[UIFont fontWithDescriptor:size:]`
+   /// as they were before the hook.
+   static NAMED: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+   static DESCRIBED: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
-   type FontWithName = unsafe extern "C" fn(Id, Sel, Id, f64) -> Id;
+   /// `objc_msgSend` cast to one method's exact signature.
+   macro_rules! send {
+      ($name:ident ($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {
+         /// # Safety
+         ///
+         /// `object` is nil or responds to `selector` with this signature.
+         unsafe fn $name(object: Id, selector: Sel $(, $arg: $ty)*) -> $ret {
+            // SAFETY: the caller matches the method's signature.
+            unsafe {
+               let send: unsafe extern "C" fn(Id, Sel $(, $ty)*) -> $ret =
+                  mem::transmute(objc_msgSend as unsafe extern "C" fn());
+               send(object, selector $(, $arg)*)
+            }
+         }
+      };
+   }
+   send!(send() -> Id);
+   send!(send_text(text: *const c_char) -> Id);
+   send!(send_one(arg: Id) -> Id);
+   send!(send_two(arg: Id, size: f64) -> Id);
+   send!(send_cstr() -> *const c_char);
 
-   /// `name` as an NSString, when the theme renames it.
+   fn class(name: &CStr) -> Id {
+      // SAFETY: a lookup by NUL-terminated name, nil when missing.
+      unsafe { objc_getClass(name.as_ptr()) }
+   }
+
+   fn sel(name: &CStr) -> Sel {
+      // SAFETY: registers or finds a selector by NUL-terminated name.
+      unsafe { sel_registerName(name.as_ptr()) }
+   }
+
+   /// The NSString for `text`.
+   fn string(text: &str) -> Option<Id> {
+      let text = CString::new(text).ok()?;
+      // SAFETY: NSString's `stringWithUTF8String:` copies the C string.
+      Some(unsafe { send_text(class(c"NSString"), sel(c"stringWithUTF8String:"), text.as_ptr()) })
+   }
+
+   /// `object`'s name resolved through the theme, as an NSString.
    ///
    /// # Safety
    ///
-   /// `name` is an NSString or nil.
-   unsafe fn renamed(name: Id) -> Option<Id> {
-      if name.is_null() {
-         return None;
-      }
-      let utf8: unsafe extern "C" fn(Id, Sel) -> *const c_char = unsafe { mem::transmute(objc_msgSend as *const ()) };
-      // SAFETY: `name` is an NSString, whose `UTF8String` returns a
-      // NUL-terminated string for the object's lifetime.
-      let at = unsafe { utf8(name, sel_registerName(c"UTF8String".as_ptr())) };
+   /// `object` is an NSString or nil.
+   unsafe fn resolved(object: Id) -> Option<Id> {
+      // SAFETY: an NSString's `UTF8String` is NUL-terminated for its lifetime.
+      let at = unsafe { send_cstr(object, sel(c"UTF8String")) };
       if at.is_null() {
          return None;
       }
-      // SAFETY: as above, and a null string is refused.
-      let requested = unsafe { CStr::from_ptr(at) };
-      let resolved = resolve_requested(requested.to_str().ok()?)?;
-      let resolved = CString::new(resolved).ok()?;
-      let string: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id =
-         unsafe { mem::transmute(objc_msgSend as *const ()) };
-      // SAFETY: NSString's `stringWithUTF8String:` copies the C string.
-      Some(unsafe {
-         string(
-            objc_getClass(c"NSString".as_ptr()),
-            sel_registerName(c"stringWithUTF8String:".as_ptr()),
-            resolved.as_ptr(),
-         )
-      })
+      // SAFETY: as above.
+      let requested = unsafe { CStr::from_ptr(at) }.to_str().ok()?;
+      string(&resolve_requested(requested)?)
    }
 
    unsafe extern "C" fn font_with_name(class: Id, selector: Sel, name: Id, size: f64) -> Id {
-      let original = ORIGINAL.load(Ordering::Acquire);
+      let original = NAMED.load(Ordering::Acquire);
       if original.is_null() {
          return ptr::null_mut();
       }
       // SAFETY: the selector's signature is `fontWithName:size:`, and the
       // stored pointer is its original implementation.
-      let original: FontWithName = unsafe { mem::transmute(original) };
+      let original: unsafe extern "C" fn(Id, Sel, Id, f64) -> Id =
+         unsafe { mem::transmute(original) };
       // SAFETY: as above, with the name the theme swaps it for.
-      if let Some(renamed) = unsafe { renamed(name) } {
+      if let Some(renamed) = unsafe { resolved(name) } {
          let font = unsafe { original(class, selector, renamed, size) };
          if !font.is_null() {
             return font;
@@ -229,17 +252,79 @@ pub fn install() {
       unsafe { original(class, selector, name, size) }
    }
 
-   if ORIGINAL.load(Ordering::Acquire).is_null() {
-      // SAFETY: UIFont is the class the method is on, and the replacement
-      // matches `fontWithName:size:`'s signature.
+   unsafe extern "C" fn font_with_descriptor(
+      class: Id,
+      selector: Sel,
+      descriptor: Id,
+      size: f64,
+   ) -> Id {
+      let original = DESCRIBED.load(Ordering::Acquire);
+      if original.is_null() {
+         return ptr::null_mut();
+      }
+      // SAFETY: the selector's signature is `fontWithDescriptor:size:`, and
+      // the stored pointer is its original implementation.
+      let original: unsafe extern "C" fn(Id, Sel, Id, f64) -> Id =
+         unsafe { mem::transmute(original) };
+      // SAFETY: the descriptor is a UIFontDescriptor or nil.
+      if let Some(renamed) = unsafe { renamed_descriptor(descriptor, size) } {
+         let font = unsafe { original(class, selector, renamed, size) };
+         if !font.is_null() {
+            return font;
+         }
+      }
+      // SAFETY: as above, with the caller's descriptor.
+      unsafe { original(class, selector, descriptor, size) }
+   }
+
+   /// `descriptor` with its font name resolved, when the theme renames it.
+   ///
+   /// # Safety
+   ///
+   /// `descriptor` is a UIFontDescriptor or nil.
+   unsafe fn renamed_descriptor(descriptor: Id, size: f64) -> Option<Id> {
+      if descriptor.is_null() {
+         return None;
+      }
+      let key = string("NSFontNameAttribute")?;
+      // SAFETY: `objectForKey:` reads the descriptor's attributes.
+      let name = unsafe { send_one(descriptor, sel(c"objectForKey:"), key) };
+      let renamed = unsafe { resolved(name) }?;
+      // SAFETY: an instance method with these argument types.
+      let descriptor = unsafe { send_two(descriptor, sel(c"fontDescriptorWithName:size:"), renamed, size) };
+      (!descriptor.is_null()).then_some(descriptor)
+   }
+
+   /// Swaps `selector` of UIFont for `hook`, keeping the original.
+   ///
+   /// # Safety
+   ///
+   /// `hook` matches `selector`'s signature, and `original` is empty.
+   unsafe fn install_method(selector: &CStr, hook: *mut c_void, original: &AtomicPtr<c_void>) {
+      // SAFETY: UIFont is the class the method is on, and the caller matches
+      // its signature.
       unsafe {
-         let class = objc_getClass(c"UIFont".as_ptr());
-         let method = class_getClassMethod(class, sel_registerName(c"fontWithName:size:".as_ptr()));
+         let class = class(c"UIFont");
+         if class.is_null() {
+            return;
+         }
+         let method = class_getClassMethod(class, sel(selector));
          if method.is_null() {
             return;
          }
-         let original = method_setImplementation(method, font_with_name as *mut c_void);
-         ORIGINAL.store(original, Ordering::Release);
+         original.store(method_setImplementation(method, hook), Ordering::Release);
+      }
+   }
+
+   if NAMED.load(Ordering::Acquire).is_null() {
+      // SAFETY: each hook has its selector's signature.
+      unsafe {
+         install_method(c"fontWithName:size:", font_with_name as *mut c_void, &NAMED);
+         install_method(
+            c"fontWithDescriptor:size:",
+            font_with_descriptor as *mut c_void,
+            &DESCRIBED,
+         );
       }
    }
 }
