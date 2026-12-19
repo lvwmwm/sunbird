@@ -21,6 +21,17 @@ use crate::{
    spec::ThemeSpec,
 };
 
+/// Sunbird's own settings for a theme, beside its `@param`s.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookSettings {
+   /// Radius scale in percent, 100 leaving radii as Discord draws them.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub radius: Option<u16>,
+   /// Whether the theme's `@font-face` fonts load.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub fonts:  Option<bool>,
+}
+
 /// Persisted theme configuration in `<sunbird-home>/themes.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeConfig {
@@ -32,6 +43,9 @@ pub struct ThemeConfig {
    /// its own while another shows.
    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
    pub settings:  BTreeMap<String, Picked>,
+   /// Sunbird's own settings for each theme, by file.
+   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+   pub looks:     BTreeMap<String, LookSettings>,
 }
 
 impl ThemeConfig {
@@ -39,6 +53,24 @@ impl ThemeConfig {
    #[must_use]
    pub fn picked(&self, file: &str) -> Picked {
       self.settings.get(file).cloned().unwrap_or_default()
+   }
+
+   /// Sunbird's own settings for `file`.
+   #[must_use]
+   pub fn look(&self, file: &str) -> LookSettings {
+      self.looks.get(file).copied().unwrap_or_default()
+   }
+
+   /// `file`'s radius scale in percent.
+   #[must_use]
+   pub fn radius(&self, file: &str) -> u16 {
+      self.look(file).radius.unwrap_or(100)
+   }
+
+   /// Whether `file`'s fonts load.
+   #[must_use]
+   pub fn fonts(&self, file: &str) -> bool {
+      self.look(file).fonts.unwrap_or(false)
    }
 }
 
@@ -431,6 +463,7 @@ mod tests {
          active:    Some("dracula.theme.css".to_owned()),
          quick_css: "--accent-color: #bd93f9;".to_owned(),
          settings:  BTreeMap::new(),
+         looks:     BTreeMap::new(),
       };
       save_config(&cfg_path, &cfg).expect("save");
       let loaded = load_config(&cfg_path);
@@ -472,6 +505,7 @@ mod tests {
             "ink.theme.css".to_owned(),
             Picked::from([("bg".to_owned(), serde_json::json!("#101010"))]),
          )]),
+         looks:     BTreeMap::new(),
       };
       save_config(&cfg_path, &cfg).expect("save");
       let saved = fs::read_to_string(&cfg_path).expect("read");

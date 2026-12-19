@@ -25,7 +25,9 @@ use crate::{
          notice_section,
          section,
          select_row,
+         slider_row,
          switch_row,
+         switch_row_extra,
          text_field,
          value_row,
       },
@@ -56,13 +58,18 @@ pub fn sections(status: Option<&(String, i64)>) -> Vec<Tree> {
                .description
                .clone()
                .or_else(|| theme.author.as_ref().map(|author| format!("By {author}")));
-            switch_row(
+            switch_row_extra(
                Some(ICON_THEMES),
                &theme.name,
                subtitle.as_deref(),
                active.as_deref() == Some(theme.file.as_str()),
-               Press::OpenTheme(index),
                Press::ToggleTheme(index),
+               Press::ToggleTheme(index),
+               super::pages::icon_button(
+                  super::ICON_SETTINGS,
+                  &format!("{} settings", theme.name),
+                  Press::OpenTheme(index),
+               ),
             )
          })
          .collect()
@@ -124,6 +131,23 @@ pub fn theme_page(index: usize) -> (String, Vec<Tree>) {
       switch.push(value_row("Colors set", &value));
    }
    sections.push(section("", switch));
+   let mut look_rows = vec![slider_row(
+      "Corner radius",
+      looks::radius(&theme.file) / super::RADIUS_STEP,
+      200 / super::RADIUS_STEP,
+      Press::SetRadius(index, 0),
+   )];
+   if cfg!(target_os = "ios") {
+      look_rows.push(switch_row(
+         None,
+         "Theme fonts",
+         Some("Use the fonts the theme names"),
+         looks::fonts(&theme.file),
+         Press::ToggleFonts(index),
+         Press::ToggleFonts(index),
+      ));
+   }
+   sections.push(section("Theme settings", look_rows));
    sections.extend(param_sections(
       index,
       &theme.params,

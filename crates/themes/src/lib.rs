@@ -7,6 +7,7 @@ pub mod aliases;
 pub mod color;
 pub mod css;
 pub mod elements;
+pub mod fonts;
 pub mod import;
 pub mod manifest;
 pub mod mobile;

@@ -189,6 +189,14 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
                });
                (*event == prop!("layout").key() && width.is_some_and(super::cards::measured))
                   .then_some(Job::Refresh)
+            } else if let Press::SetRadius(index, _) = press {
+               (*event == prop!("change").key())
+                  .then(|| {
+                     slider_value(payload).map(|value| {
+                        Job::Press(Press::SetRadius(index, value * super::RADIUS_STEP))
+                     })
+                  })
+                  .flatten()
             } else {
                (*event == Prop::PRESS.key()).then_some(Job::Press(press))
             }
@@ -214,6 +222,25 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
       (_, Some(4)) => Action::Replace(without_frames(frame, &taken)),
       _ => Action::Drop,
    }
+}
+
+/// A slider's new value: the number itself or an object holding it.
+fn slider_value(payload: &Value) -> Option<u16> {
+   let value = match payload {
+      Value::Obj(_) => payload.field(prop!("value").key())?,
+      other => other,
+   };
+   let number = match value {
+      Value::I32(value) => f64::from(*value),
+      Value::F64(value) => *value,
+      _ => return None,
+   };
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "a slider value is a small non-negative number"
+   )]
+   Some(number.round().clamp(0.0, f64::from(u16::MAX)) as u16)
 }
 
 /// A `changeText` payload is the text itself or an object holding it.

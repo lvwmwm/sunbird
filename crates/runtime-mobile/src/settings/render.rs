@@ -255,6 +255,7 @@ impl Settings {
             | Press::PickTheme
             | Press::OpenSite
             | Press::Measure
+            | Press::SetRadius(..)
             | Press::CheckUpdates
             | Press::PluginEntry(_),
          ) => Vec::new(),
@@ -308,6 +309,7 @@ impl Settings {
             | Press::ToggleRemoteShell
             | Press::ToggleChannel
             | Press::ToggleTheme(_)
+            | Press::ToggleFonts(_)
             | Press::ToggleHideInstalled),
          ) => self.rerender_all(Some(press)),
          Job::Press(Press::Back) => self.close_top(),

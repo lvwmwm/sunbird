@@ -73,6 +73,8 @@ use crate::{
 pub use rows::is_radius;
 
 const FIRST_ID: i32 = 0x5000_0000;
+/// What one slider step of a theme's radius scale is, in percent.
+pub const RADIUS_STEP: u16 = 5;
 /// The host drops motion slots at or above 65536, and Rust counts its own up
 /// from 0, so phoenix takes them downward from the top.
 const SLOT_END: i32 = 1 << 16;
@@ -163,6 +165,11 @@ enum Press {
    ToggleChannel,
    /// Whether the install page leaves out the plugins that are already on.
    ToggleHideInstalled,
+   /// A theme's radius scale, by its index in [`crate::themes::looks::list`]
+   /// and the slider's percent.
+   SetRadius(usize, u16),
+   /// A theme's font switch, by the same index.
+   ToggleFonts(usize),
    /// A plugin's row under Sunbird's in Discord's Settings list, by its id.
    PluginEntry(u64),
    Back,

@@ -112,6 +112,39 @@ pub fn reload() -> Result<(), String> {
    Ok(())
 }
 
+/// `file`'s radius scale in percent.
+pub fn radius(file: &str) -> u16 {
+   config().radius(file)
+}
+
+/// Whether `file`'s fonts load.
+pub fn fonts(file: &str) -> bool {
+   config().fonts(file)
+}
+
+/// Sets theme `index`'s radius scale, which applies to what draws next.
+pub fn set_radius(index: usize, percent: u16) {
+   let Some(theme) = list().into_iter().nth(index) else {
+      return;
+   };
+   let mut config = config();
+   config.looks.entry(theme.file).or_default().radius = Some(percent.min(200));
+   save(&config);
+   super::apply_looks(&config);
+}
+
+/// Turns theme `index`'s fonts on or off, showing them at once.
+pub fn toggle_fonts(index: usize) {
+   let Some(theme) = list().into_iter().nth(index) else {
+      return;
+   };
+   let mut config = config();
+   let on = config.fonts(&theme.file);
+   config.looks.entry(theme.file).or_default().fonts = Some(!on);
+   save(&config);
+   show(load_active_spec(&themes_dir(), &config).as_slice());
+}
+
 /// What was picked for `file`'s `@param`s.
 pub fn picked(file: &str) -> Picked {
    config().picked(file)
@@ -151,6 +184,9 @@ fn hold(held: Option<Held>) {
 /// Shows `layers` once who holds them is known, so every open page lists the
 /// theme showing.
 fn show(layers: &[ThemeSpec]) {
+   let config = config();
+   super::apply_looks(&config);
+   super::apply_fonts(&config, layers);
    if let Err(off) = super::show(layers) {
       log::warn!("themes: {off}");
    }

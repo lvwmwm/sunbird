@@ -234,7 +234,7 @@ fn plugin_heading(
 }
 
 /// A round icon button, for a card's settings shortcut.
-fn icon_button(icon: &str, label: &str, press: Press) -> Tree {
+pub fn icon_button(icon: &str, label: &str, press: Press) -> Tree {
    let mut button = haptic(badge(template_color(SURFACE), 34.0, icon));
    button.press = Some(press);
    button.set(Prop::ON, Some(Value::Arr(vec![text("press")])));
