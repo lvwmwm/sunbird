@@ -45,9 +45,15 @@ static SHOWING: Mutex<Option<String>> = Mutex::new(None);
 #[derive(serde::Deserialize)]
 struct Manifest {
    #[serde(default)]
-   name:  String,
+   name:        String,
    #[serde(default)]
-   icons: BTreeMap<String, String>,
+   description: String,
+   #[serde(default)]
+   author:      String,
+   #[serde(default)]
+   version:     String,
+   #[serde(default)]
+   icons:       BTreeMap<String, String>,
 }
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
@@ -58,9 +64,14 @@ struct Config {
 /// One installed pack.
 #[derive(Clone)]
 pub struct Pack {
-   pub folder: String,
-   pub name:   String,
-   pub icons:  usize,
+   pub folder:      String,
+   pub name:        String,
+   pub description: String,
+   pub author:      String,
+   pub version:     String,
+   pub icons:       usize,
+   /// One icon of the pack, as the card's picture.
+   pub preview:     Option<String>,
 }
 
 /// Whether an icon pack is showing.
@@ -110,13 +121,17 @@ pub fn load(home: &Path) {
          continue;
       };
       packs.push(Pack {
-         folder: folder.to_owned(),
-         name:   if manifest.name.is_empty() {
+         folder:      folder.to_owned(),
+         name:        if manifest.name.is_empty() {
             folder.to_owned()
          } else {
             manifest.name.clone()
          },
-         icons: manifest.icons.len(),
+         description: manifest.description.clone(),
+         author:      manifest.author.clone(),
+         version:     manifest.version.clone(),
+         icons:       manifest.icons.len(),
+         preview:     manifest.icons.values().find_map(|value| resolve(&path, value)),
       });
       manifests.insert(folder.to_owned(), (path, manifest));
    }
@@ -149,6 +164,72 @@ pub fn set_active(home: &Path, folder: Option<&str>) -> Result<(), String> {
    std::fs::write(&path, bytes).map_err(|err| format!("Saving {}: {err}", path.display()))?;
    load(home);
    Ok(())
+}
+
+/// Saves `manifest` as a pack named after it or `hint`, replacing that pack,
+/// and returns its name.
+pub fn install(home: &Path, hint: &str, manifest: &[u8]) -> Result<String, String> {
+   let parsed: Manifest =
+      serde_json::from_slice(manifest).map_err(|err| format!("Not an icon pack: {err}"))?;
+   if parsed.icons.is_empty() {
+      return Err("The icon pack has no icons".to_owned());
+   }
+   let name = if parsed.name.is_empty() {
+      hint.to_owned()
+   } else {
+      parsed.name
+   };
+   let folder = slug(&name);
+   if folder.is_empty() {
+      return Err("The icon pack needs a name".to_owned());
+   }
+   let dir = home.join("icon-packs").join(&folder);
+   std::fs::create_dir_all(&dir).map_err(|err| format!("Creating {}: {err}", dir.display()))?;
+   let path = dir.join(MANIFEST);
+   std::fs::write(&path, manifest).map_err(|err| format!("Saving {}: {err}", path.display()))?;
+   load(home);
+   Ok(name)
+}
+
+/// Downloads the icon pack at `url` and installs it.
+pub fn download(home: &Path, url: &str) -> Result<String, String> {
+   if !url.starts_with("https://") {
+      return Err("Icon pack links must start with https://".to_owned());
+   }
+   let request = phoenix_runtime::fetch::Request {
+      url:              url.to_owned(),
+      method:           "GET".to_owned(),
+      headers:          Vec::new(),
+      body:             None,
+      follow_redirects: false,
+   };
+   let response = phoenix_runtime::fetch::send_within(request, |next| next.starts_with("https://"))
+      .map_err(|err| format!("Downloading the icon pack: {err}"))?;
+   if !(200..300).contains(&response.status) {
+      return Err(format!("Downloading the icon pack: HTTP {}", response.status));
+   }
+   let hint = url
+      .rsplit('/')
+      .next()
+      .unwrap_or("pack")
+      .trim_end_matches(".json");
+   install(home, hint, &response.body)
+}
+
+/// A folder name from `name`: letters, digits and dashes.
+fn slug(name: &str) -> String {
+   let mut slug = String::new();
+   let mut dash = false;
+   for letter in name.chars() {
+      if letter.is_ascii_alphanumeric() {
+         slug.push(letter.to_ascii_lowercase());
+         dash = false;
+      } else if !dash && !slug.is_empty() {
+         slug.push('-');
+         dash = true;
+      }
+   }
+   slug.trim_end_matches('-').to_owned()
 }
 
 fn active_name(home: &Path) -> Option<String> {

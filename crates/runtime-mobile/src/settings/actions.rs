@@ -42,6 +42,16 @@ pub fn act(job: &Job, haptics: &mut super::haptics::Haptics) {
       Job::Haptic(ref kind) => haptics.remember(kind),
       Job::Log => LOG_QUEUED.store(false, Ordering::Relaxed),
       Job::NavigateTo(_) | Job::Draft(..) | Job::Refresh | Job::ThemeChanged => {},
+      Job::PickedIcon(ref picked) => {
+         match picked {
+            Ok(Some((file, bytes))) => icon_status(install_icon(file, bytes)),
+            Ok(None) => {},
+            Err(err) => {
+               log::error!("file picker: {err}");
+               icon_status(Err(format!("The file picker failed: {err}")));
+            },
+         }
+      },
       Job::PickedTheme(ref picked) => {
          let result = match picked {
             Ok(Some((file, bytes))) => crate::themes::looks::import(file, bytes),
@@ -116,6 +126,7 @@ fn submit(field: Field) {
          installed(phoenix_runtime::install(input), input);
       },
       Field::ThemeUrl if !input.is_empty() => theme_status(crate::themes::looks::download(input)),
+      Field::IconUrl if !input.is_empty() => icon_status(download_icon(input)),
       Field::ThemeParam(theme, at) => pick_param(theme, at, |param, _| typed(param, input)),
       Field::Repository if !input.is_empty() => add_repo(draft.clone()),
       Field::Setting(index, at) => {
@@ -154,6 +165,7 @@ fn submit(field: Field) {
       Field::Eval
       | Field::Install
       | Field::ThemeUrl
+      | Field::IconUrl
       | Field::Repository
       | Field::Search(_)
       | Field::Code(_) => {},
@@ -256,7 +268,8 @@ fn press(pressed: Press) {
       },
       Press::ToggleChannel => toggle_channel(),
       Press::SetRadius(index, percent) => crate::themes::looks::set_radius(index, percent),
-      Press::SetIconPack(index) => set_icon_pack(index),
+      Press::SelectIconPack(index) => select_icon_pack(index),
+      Press::PickIcon => crate::picker::pick(crate::settings::picked_icon),
       Press::ToggleHideInstalled => {
          let mut settings = settings();
          settings.hide_installed = !settings.hide_installed;
@@ -275,7 +288,6 @@ fn press(pressed: Press) {
       | Press::OpenUpdater
       | Press::OpenImport(_)
       | Press::OpenThemes
-      | Press::OpenIcons
       | Press::OpenConsole
       | Press::OpenPlugin(_)
       | Press::OpenTheme(_)
@@ -325,9 +337,41 @@ fn import_list(picked: crate::picker::Picked) {
    }
 }
 
+/// Downloads the icon pack at `url` and shows it.
+fn download_icon(url: &str) -> Result<String, String> {
+   let home = phoenix_runtime::state()
+      .map(|state| state.home.clone())
+      .ok_or("Phoenix has not started")?;
+   let name = crate::icons::download(&home, url)?;
+   Ok(format!("Imported {name}"))
+}
+
+/// Installs the icon pack file the picker returned.
+fn install_icon(file: &str, bytes: &[u8]) -> Result<String, String> {
+   let home = phoenix_runtime::state()
+      .map(|state| state.home.clone())
+      .ok_or("Phoenix has not started")?;
+   let hint = file.trim_end_matches(".json");
+   let name = crate::icons::install(&home, hint, bytes)?;
+   Ok(format!("Imported {name}"))
+}
+
+/// Shows an icon import's outcome as a toast, and keeps a failure in the log.
+fn icon_status(result: Result<String, String>) {
+   match result {
+      Ok(done) => {
+         let _ = crate::picker::toast(&done);
+      },
+      Err(err) => {
+         log::error!("icons: {err}");
+         let _ = crate::picker::toast(&err);
+      },
+   }
+}
+
 /// Shows icon pack `index`, or Discord's own icons, and keeps it for the
 /// next start.
-fn set_icon_pack(index: Option<usize>) {
+fn select_icon_pack(index: Option<usize>) {
    let folder = index.and_then(|index| {
       crate::icons::packs()
          .get(index)

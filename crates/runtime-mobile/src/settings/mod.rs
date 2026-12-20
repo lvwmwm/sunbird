@@ -11,7 +11,6 @@ mod cards;
 mod code;
 mod console;
 mod haptics;
-mod icon_packs;
 mod pages;
 mod plugin;
 mod render;
@@ -142,10 +141,11 @@ enum Press {
    /// A progress bar's track, which reports its width for its fill's spring.
    Measure,
    OpenThemes,
-   /// The Icon packs page, and making pack `index` of
-   /// [`crate::icons::packs`] show, or Discord's own icons for `None`.
-   OpenIcons,
-   SetIconPack(Option<usize>),
+   /// A pack card: shows pack `index` of [`crate::icons::packs`], or
+   /// Discord's own icons for `None`.
+   SelectIconPack(Option<usize>),
+   /// Imports an icon pack from a file the picker returns.
+   PickIcon,
    /// A theme's page, by its index in [`crate::themes::looks::list`].
    OpenTheme(usize),
    /// Shows a theme by the same index, or Discord's colors when it is showing.
@@ -182,7 +182,6 @@ enum PageKind {
    DiscordUpdate,
    Themes,
    Theme(usize),
-   Icons,
 }
 
 /// What the UI thread hands to the worker. UI ops must not be sent from the
@@ -197,6 +196,7 @@ enum Job {
    /// The file picker's answer, for a plugin or a theme.
    Picked(crate::picker::Picked),
    PickedTheme(crate::picker::Picked),
+   PickedIcon(crate::picker::Picked),
    /// Something the open pages show changed.
    Refresh,
    /// Phoenix redrawn Settings for another light/dark theme.
@@ -207,6 +207,7 @@ enum Job {
 enum Import {
    Plugin,
    Theme,
+   Icons,
    Repositories,
 }
 
@@ -222,6 +223,7 @@ enum Field {
    Eval,
    Install,
    ThemeUrl,
+   IconUrl,
    Search(Search),
    /// A number or color `@param`, indexed like [`Press::ThemeParam`].
    ThemeParam(usize, usize),
@@ -375,7 +377,11 @@ pub fn start() {
          act(&job, &mut haptics);
          let plugins = matches!(
             job,
-            Job::Press(_) | Job::Picked(_) | Job::PickedTheme(_) | Job::Refresh
+            Job::Press(_)
+            | Job::Picked(_)
+            | Job::PickedTheme(_)
+            | Job::PickedIcon(_)
+            | Job::Refresh
          )
          .then(phoenix_runtime::plugins);
          let ops = {
@@ -398,6 +404,7 @@ pub fn start() {
                      | Field::Install
                      | Field::Repository
                      | Field::ThemeUrl
+                     | Field::IconUrl
                      | Field::Search(_)
                      | Field::ThemeParam(..) => true,
                      Field::Setting(index, _) | Field::Code(index) => {
@@ -523,6 +530,11 @@ pub fn picked(picked: crate::picker::Picked) {
 /// Hands the file picker's answer for a theme to the worker.
 pub fn picked_theme(picked: crate::picker::Picked) {
    send(Job::PickedTheme(picked));
+}
+
+/// Hands the file picker's answer for an icon pack to the worker.
+pub fn picked_icon(picked: crate::picker::Picked) {
+   send(Job::PickedIcon(picked));
 }
 
 fn send(job: Job) {

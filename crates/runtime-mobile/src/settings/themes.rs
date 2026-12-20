@@ -51,16 +51,25 @@ use crate::{
 
 const ICON_DELETE: &str = "res://ic_mana_trash";
 
+#[expect(clippy::too_many_lines, reason = "the theme and icon pack lists")]
 pub fn sections(status: Option<&(String, i64)>) -> Vec<Tree> {
    let listed = looks::list();
    let active = looks::active_file();
    let mut sections = vec![
-      section("", vec![button_row(
-         Import::Theme.title(),
-         ICON_THEMES,
-         Some(Press::OpenImport(Import::Theme)),
-         true,
-      )]),
+      section("", vec![
+         button_row(
+            Import::Theme.title(),
+            ICON_THEMES,
+            Some(Press::OpenImport(Import::Theme)),
+            true,
+         ),
+         button_row(
+            Import::Icons.title(),
+            super::ICON_FILE,
+            Some(Press::OpenImport(Import::Icons)),
+            true,
+         ),
+      ]),
       search_section(Search::Themes),
    ];
    sections.extend(health_notices(&themes::health()));
@@ -97,6 +106,52 @@ pub fn sections(status: Option<&(String, i64)>) -> Vec<Tree> {
          "No themes found"
       },
       ICON_THEMES,
+   ));
+   let showing = crate::icons::showing();
+   let packs = crate::icons::packs();
+   sections.push(section("Icon packs", Vec::new()));
+   sections.push(section("", vec![switch_row(
+      None,
+      "Discord's own icons",
+      None,
+      showing.is_none(),
+      Press::SelectIconPack(None),
+      Press::SelectIconPack(None),
+   )]));
+   for (index, pack) in packs.iter().enumerate() {
+      let count = format!("{} icons", pack.icons);
+      let subtitle = [
+         pack.description.as_str(),
+         pack.author.as_str(),
+         pack.version.as_str(),
+         count.as_str(),
+      ]
+      .into_iter()
+      .filter(|part| !part.is_empty())
+      .collect::<Vec<_>>()
+      .join(" \u{00B7} ");
+      let row = switch_row(
+         pack.preview.as_deref(),
+         &pack.name,
+         (!subtitle.is_empty()).then_some(subtitle.as_str()),
+         showing.as_deref() == Some(pack.folder.as_str()),
+         Press::SelectIconPack(Some(index)),
+         Press::SelectIconPack(Some(index)),
+      );
+      let mut item = section("", vec![row]);
+      item.filter = Some(Filter::Card(
+         pack.name.as_str().into(),
+         subtitle.into_boxed_str(),
+      ));
+      sections.push(item);
+   }
+   sections.push(empty_results(
+      if packs.is_empty() {
+         "No icon packs yet"
+      } else {
+         "No icon packs found"
+      },
+      super::ICON_FILE,
    ));
    if let Some((message, color)) = status {
       let mut line = log_line(&[(message.clone(), *color)]);
