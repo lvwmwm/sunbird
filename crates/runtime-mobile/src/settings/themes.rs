@@ -110,14 +110,6 @@ pub fn sections(status: Option<&(String, i64)>) -> Vec<Tree> {
    let showing = crate::icons::showing();
    let packs = crate::icons::packs();
    sections.push(section("Icon packs", Vec::new()));
-   sections.push(section("", vec![switch_row(
-      None,
-      "Discord's own icons",
-      None,
-      showing.is_none(),
-      Press::SelectIconPack(None),
-      Press::SelectIconPack(None),
-   )]));
    for (index, pack) in packs.iter().enumerate() {
       let count = format!("{} icons", pack.icons);
       let subtitle = [
@@ -130,13 +122,18 @@ pub fn sections(status: Option<&(String, i64)>) -> Vec<Tree> {
       .filter(|part| !part.is_empty())
       .collect::<Vec<_>>()
       .join(" \u{00B7} ");
-      let row = switch_row(
+      let row = switch_row_extra(
          pack.preview.as_deref(),
          &pack.name,
          (!subtitle.is_empty()).then_some(subtitle.as_str()),
          showing.as_deref() == Some(pack.folder.as_str()),
          Press::SelectIconPack(Some(index)),
          Press::SelectIconPack(Some(index)),
+         super::pages::icon_button(
+            super::ICON_SETTINGS,
+            &format!("{} settings", pack.name),
+            Press::OpenIconPack(index),
+         ),
       );
       let mut item = section("", vec![row]);
       item.filter = Some(Filter::Card(
@@ -223,6 +220,49 @@ pub fn theme_page(index: usize) -> (String, Vec<Tree>) {
    info.push(value_row("File", &theme.file));
    sections.push(section("Info", info));
    (theme.name, sections)
+}
+
+/// Pack `index`'s page: its switch, what it holds, and uninstalling it.
+pub fn icon_pack_page(index: usize) -> (String, Vec<Tree>) {
+   let Some(pack) = crate::icons::packs().get(index).cloned() else {
+      return ("Icon pack".to_owned(), Vec::new());
+   };
+   let showing = crate::icons::showing().as_deref() == Some(pack.folder.as_str());
+   let switch = switch_row(
+      pack.preview.as_deref(),
+      "Enabled",
+      None,
+      showing,
+      Press::SelectIconPack(Some(index)),
+      Press::SelectIconPack(Some(index)),
+   );
+   let mut info = vec![
+      value_row("Name", &pack.name),
+      value_row("Icons", &pack.icons.to_string()),
+      value_row("Folder", &pack.folder),
+   ];
+   if !pack.author.is_empty() {
+      info.push(value_row("Author", &pack.author));
+   }
+   if !pack.version.is_empty() {
+      info.push(value_row("Version", &pack.version));
+   }
+   if !pack.description.is_empty() {
+      info.push(value_row("Description", &pack.description));
+   }
+   (
+      pack.name,
+      vec![
+         section("", vec![switch]),
+         section("Info", info),
+         section("", vec![danger(button_row(
+            "Uninstall",
+            ICON_DELETE,
+            Some(Press::DeleteIconPack(index)),
+            false,
+         ))]),
+      ],
+   )
 }
 
 /// The radius row's own text, for its value `percent`.

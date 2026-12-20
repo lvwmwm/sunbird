@@ -225,6 +225,20 @@ pub fn ready() -> bool {
 /// the main thread, the guest may hold the UI lock while it waits on that
 /// thread.
 pub fn apply_ops(batch: &[u8]) -> bool {
+   let _guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+   send_batch(batch)
+}
+
+/// Sends a UI-op batch built while holding the UI lock, so the ids it names
+/// cannot change between building and sending.
+pub fn apply_ops_with(build: impl FnOnce() -> Vec<u8>) -> bool {
+   let _guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+   let batch = build();
+   send_batch(&batch)
+}
+
+/// The locked body of both senders: the theme's swaps, then the host.
+fn send_batch(batch: &[u8]) -> bool {
    let scaled = crate::themes::apply_batch(Action::Pass, batch);
    let batch = match &scaled {
       Action::Replace(bytes) => bytes.as_slice(),
@@ -232,7 +246,6 @@ pub fn apply_ops(batch: &[u8]) -> bool {
    };
    let mut frame = vec![0; 4];
    frame.extend_from_slice(batch);
-   let _guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
    invoke(&frame)
 }
 

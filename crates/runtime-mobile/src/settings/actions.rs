@@ -269,6 +269,7 @@ fn press(pressed: Press) {
       Press::ToggleChannel => toggle_channel(),
       Press::SetRadius(index, percent) => crate::themes::looks::set_radius(index, percent),
       Press::SelectIconPack(index) => select_icon_pack(index),
+      Press::DeleteIconPack(index) => delete_icon_pack(index),
       Press::PickIcon => crate::picker::pick(crate::settings::picked_icon),
       Press::ToggleHideInstalled => {
          let mut settings = settings();
@@ -288,6 +289,7 @@ fn press(pressed: Press) {
       | Press::OpenUpdater
       | Press::OpenImport(_)
       | Press::OpenThemes
+      | Press::OpenIconPack(_)
       | Press::OpenConsole
       | Press::OpenPlugin(_)
       | Press::OpenTheme(_)
@@ -380,8 +382,33 @@ fn select_icon_pack(index: Option<usize>) {
    let Some(home) = phoenix_runtime::state().map(|state| state.home.clone()) else {
       return;
    };
-   if let Err(err) = crate::icons::set_active(&home, folder.as_deref()) {
+   // The switch turns the pack off, so no pack stays when it is showing.
+   let chosen = if folder.is_some() && folder == crate::icons::showing() {
+      None
+   } else {
+      folder
+   };
+   if let Err(err) = crate::icons::set_active(&home, chosen.as_deref()) {
       log::error!("icons: {err}");
+      return;
+   }
+   crate::icons::flush();
+}
+
+/// Deletes pack `index` and shows what is left.
+fn delete_icon_pack(index: usize) {
+   let Some(pack) = crate::icons::packs().get(index).cloned() else {
+      return;
+   };
+   let Some(home) = phoenix_runtime::state().map(|state| state.home.clone()) else {
+      return;
+   };
+   match crate::icons::remove(&home, &pack.folder) {
+      Ok(()) => crate::icons::flush(),
+      Err(err) => {
+         log::error!("icons: {err}");
+         let _ = crate::picker::toast(&err);
+      },
    }
 }
 

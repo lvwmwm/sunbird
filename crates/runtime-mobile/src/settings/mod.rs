@@ -146,6 +146,10 @@ enum Press {
    SelectIconPack(Option<usize>),
    /// Imports an icon pack from a file the picker returns.
    PickIcon,
+   /// A pack's page, by its index in [`crate::icons::packs`].
+   OpenIconPack(usize),
+   /// Deletes a pack by the same index.
+   DeleteIconPack(usize),
    /// A theme's page, by its index in [`crate::themes::looks::list`].
    OpenTheme(usize),
    /// Shows a theme by the same index, or Discord's colors when it is showing.
@@ -182,6 +186,7 @@ enum PageKind {
    DiscordUpdate,
    Themes,
    Theme(usize),
+   IconPack(usize),
 }
 
 /// What the UI thread hands to the worker. UI ops must not be sent from the

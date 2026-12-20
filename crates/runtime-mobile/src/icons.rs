@@ -4,16 +4,22 @@
 //! which resolve through the app's alias table where it ships one.
 
 use std::{
-   collections::BTreeMap,
+   collections::{
+      BTreeMap,
+      HashMap,
+   },
    path::{
       Path,
       PathBuf,
    },
    sync::{
+      LazyLock,
       Mutex,
       PoisonError,
       atomic::{
          AtomicBool,
+         AtomicU64,
+         AtomicUsize,
          Ordering,
       },
    },
@@ -22,6 +28,7 @@ use std::{
 use phoenix_ui_mobile::{
    Op,
    Prop,
+   encode,
 };
 use phoenix_wire::Value;
 
@@ -41,6 +48,16 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PACKS: Mutex<Vec<Pack>> = Mutex::new(Vec::new());
 /// The folder of the pack showing.
 static SHOWING: Mutex<Option<String>> = Mutex::new(None);
+/// The nodes that hold a pack's icon now, by id, with the Phoenix name they
+/// started as.
+static SHOWN: LazyLock<Mutex<HashMap<i32, String>>> =
+   LazyLock::new(|| Mutex::new(HashMap::new()));
+/// How many entries SHOWN has, so batches can skip its lock.
+static SHOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Bumped when the pack showing changes, so the next flush sends it again.
+static FLUSH: AtomicU64 = AtomicU64::new(0);
+/// The FLUSH value already sent.
+static FLUSHED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(serde::Deserialize)]
 struct Manifest {
@@ -149,9 +166,11 @@ pub fn load(home: &Path) {
          }
       }
    }
-   *SHOWING.lock().unwrap_or_else(PoisonError::into_inner) = active;
-   ACTIVE.store(!icons.is_empty(), Ordering::Relaxed);
+   let any = !icons.is_empty();
    *ICONS.lock().unwrap_or_else(PoisonError::into_inner) = icons;
+   *SHOWING.lock().unwrap_or_else(PoisonError::into_inner) = active;
+   ACTIVE.store(any, Ordering::Relaxed);
+   FLUSH.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Makes pack `folder` the showing one, or Discord's own icons for `None`.
@@ -214,6 +233,53 @@ pub fn download(home: &Path, url: &str) -> Result<String, String> {
       .unwrap_or("pack")
       .trim_end_matches(".json");
    install(home, hint, &response.body)
+}
+
+/// Deletes pack `folder` and turns it off.
+pub fn remove(home: &Path, folder: &str) -> Result<(), String> {
+   let dir = home.join("icon-packs").join(folder);
+   std::fs::remove_dir_all(&dir).map_err(|err| format!("Removing {}: {err}", dir.display()))?;
+   if active_name(home).as_deref() == Some(folder) {
+      set_active(home, None)?;
+   } else {
+      load(home);
+   }
+   Ok(())
+}
+
+/// Sends every node holding a pack icon again, so the pack showing applies.
+pub fn flush() {
+   let wanted = FLUSH.load(Ordering::Relaxed);
+   if wanted == FLUSHED.load(Ordering::Relaxed) {
+      return;
+   }
+   let updates = {
+      let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+      shown
+         .iter()
+         .map(|(id, name)| Op::Update {
+            id:    *id,
+            props: vec![(
+               Prop::URI,
+               Value::Str(format!("res://{name}")),
+            )],
+         })
+         .collect::<Vec<_>>()
+   };
+   let mut sent = true;
+   for chunk in updates.chunks(64) {
+      sent &= crate::bridge::apply_ops_with(|| encode(chunk));
+   }
+   if sent {
+      FLUSHED.store(wanted, Ordering::Relaxed);
+      if !active() {
+         SHOWN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+         SHOWN_COUNT.store(0, Ordering::Relaxed);
+      }
+   }
 }
 
 /// A folder name from `name`: letters, digits and dashes.
@@ -408,31 +474,56 @@ fn file_uri(path: &Path) -> String {
    uri
 }
 
-/// Swaps every `res://` icon the pack has in `ops`.
+/// Swaps every `res://` icon the pack has in `ops`, and remembers the nodes
+/// holding one so a pack change can update them.
 pub fn swap_icons(ops: &mut [Op]) -> bool {
-   if !active() {
+   let showing = active();
+   let tracking = showing || SHOWN_COUNT.load(Ordering::Relaxed) > 0;
+   if !tracking {
       return false;
    }
    let icons = ICONS.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut shown = tracking.then(|| SHOWN.lock().unwrap_or_else(PoisonError::into_inner));
    let mut changed = false;
    for op in ops {
-      let (Op::Create { props, .. } | Op::Update { props, .. }) = op else {
-         continue;
-      };
-      for (key, value) in props.iter_mut() {
-         if *key != Prop::URI {
-            continue;
-         }
-         let Value::Str(uri) = value else {
-            continue;
-         };
-         let Some(name) = uri.strip_prefix("res://") else {
-            continue;
-         };
-         if let Some(icon) = icons.get(name) {
-            *uri = icon.clone();
-            changed = true;
-         }
+      match op {
+         Op::Create { id, props, .. } | Op::Update { id, props } => {
+            for (key, value) in props.iter_mut() {
+               if *key != Prop::URI {
+                  continue;
+               }
+               let Value::Str(uri) = value else {
+                  continue;
+               };
+               if let Some(name) = uri.strip_prefix("res://") {
+                  if let Some(shown) = &mut shown
+                     && shown.insert(*id, name.to_owned()).is_none()
+                  {
+                     SHOWN_COUNT.fetch_add(1, Ordering::Relaxed);
+                  }
+                  if showing
+                     && let Some(icon) = icons.get(name)
+                  {
+                     *uri = icon.clone();
+                     changed = true;
+                  }
+               } else if let Some(shown) = &mut shown
+                  && shown.remove(id).is_some()
+               {
+                  SHOWN_COUNT.fetch_sub(1, Ordering::Relaxed);
+               }
+            }
+         },
+         Op::Delete { ids } => {
+            if let Some(shown) = &mut shown {
+               for id in ids {
+                  if shown.remove(id).is_some() {
+                     SHOWN_COUNT.fetch_sub(1, Ordering::Relaxed);
+                  }
+               }
+            }
+         },
+         _ => {},
       }
    }
    changed
