@@ -58,12 +58,16 @@ fn config() -> ThemeConfig {
    })
 }
 
-fn save(config: &ThemeConfig) {
+fn save(config: &ThemeConfig) -> bool {
    let Some(home) = home() else {
-      return;
+      return false;
    };
-   if let Err(err) = save_config(&super::config_path(&home), config) {
-      log::warn!("themes: saving themes.json: {err}");
+   match save_config(&super::config_path(&home), config) {
+      Ok(()) => true,
+      Err(err) => {
+         log::warn!("themes: saving themes.json: {err}");
+         false
+      },
    }
 }
 
@@ -109,8 +113,10 @@ pub fn owns_file(owner: &Owner) -> bool {
 
 /// Reads the active file again, for a plugin that edited it.
 pub fn reload() -> Result<(), String> {
-   super::show(load_active_spec(&themes_dir(), &config()).as_slice())
-      .map_err(|off| off.to_string())?;
+   let config = config();
+   let layers = load_active_spec(&themes_dir(), &config);
+   super::apply_looks(&config, layers.as_slice());
+   super::show(layers.as_slice()).map_err(|off| off.to_string())?;
    crate::settings::repaint();
    Ok(())
 }
@@ -119,7 +125,7 @@ pub fn reload() -> Result<(), String> {
 pub fn radius(file: &str) -> u16 {
    let config = config();
    if let Some(radius) = config.look(file).radius {
-      return radius;
+      return grid(radius);
    }
    let Ok(raw) = read_contained_theme(&themes_dir(), file) else {
       return 100;
@@ -127,7 +133,13 @@ pub fn radius(file: &str) -> u16 {
    let Ok(spec) = ThemeSpec::parse_file(file, &raw) else {
       return 100;
    };
-   spec_radius(&spec).unwrap_or(100)
+   grid(spec_radius(&spec).unwrap_or(100))
+}
+
+/// `percent` on the radius slider's step grid, 0 to 200.
+pub(super) fn grid(percent: u16) -> u16 {
+   let step = crate::settings::RADIUS_STEP;
+   ((percent.min(200) + step / 2) / step) * step
 }
 
 /// What `spec` itself asks for as a radius percent: its `--radius-scale`, or
@@ -159,7 +171,9 @@ pub fn set_radius(index: usize, percent: u16) {
    };
    let mut config = config();
    config.looks.entry(theme.file).or_default().radius = Some(percent.min(200));
-   save(&config);
+   if !save(&config) {
+      return;
+   }
    super::apply_looks(&config, &[]);
 }
 

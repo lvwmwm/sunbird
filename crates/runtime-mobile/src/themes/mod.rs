@@ -79,16 +79,13 @@ pub fn radius() -> u16 {
 
 /// Takes the radius scale the active theme's settings ask for.
 pub fn apply_looks(config: &ThemeConfig, layers: &[ThemeSpec]) {
-   let radius = config.active.as_deref().map_or(100, |file| {
-      config.look(file).radius.unwrap_or_else(|| {
-         layers
-            .iter()
-            .rev()
-            .find_map(looks::spec_radius)
-            .unwrap_or(100)
-      })
-   });
-   RADIUS.store(radius, Ordering::Relaxed);
+   let scale = config
+      .active
+      .as_deref()
+      .and_then(|file| config.look(file).radius)
+      .or_else(|| layers.iter().rev().find_map(looks::spec_radius))
+      .unwrap_or(100);
+   RADIUS.store(looks::grid(scale), Ordering::Relaxed);
 }
 
 /// Radius props, which a theme's scale multiplies.
