@@ -65,6 +65,7 @@ mod gpui_theme;
 mod headers;
 mod health;
 mod holds;
+mod icon_packs;
 mod icons;
 mod idle_timeout;
 mod js;
@@ -512,6 +513,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    };
 
    phoenix_runtime::set_platform(&Desktop);
+   icon_packs::load(home);
    let image = phoenix_runtime::target()?;
    located::load(&image, home);
    let ix = located::LazyIndex::new(&image);

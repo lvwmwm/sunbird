@@ -2444,6 +2444,11 @@ type SvgIntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut RawSvg) -> *mu
 
 static SVG: OnceLock<SvgSymbols> = OnceLock::new();
 
+/// Where `Svg::path` starts, which the loader hooks to redirect Mana icons.
+pub fn svg_path_target() -> Option<usize> {
+   SVG.get().map(|svg| svg.path as usize)
+}
+
 /// Resolves the `Svg` builders, after [`locate()`].
 pub fn locate_svg(ix: &crate::located::LazyIndex<'_>) {
    let located = crate::located::get("svg::svg_builders", || svg_builders(ix)).and_then(|svg| {
