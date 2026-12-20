@@ -269,8 +269,8 @@ pub fn import(name: &str, bytes: &[u8]) -> Result<String, String> {
 /// Imports the theme `url` serves, over HTTPS only (every redirect too) and
 /// without Discord's session.
 pub fn download(url: &str) -> Result<String, String> {
-   if !url.starts_with("https://") {
-      return Err("Theme links must start with https://".to_owned());
+   if !url.starts_with("https://") && !phoenix_runtime::fetch::local_http(url) {
+      return Err("Theme links must use https, or http on the local network".to_owned());
    }
    let request = phoenix_runtime::fetch::Request {
       url:              url.to_owned(),
@@ -279,7 +279,9 @@ pub fn download(url: &str) -> Result<String, String> {
       body:             None,
       follow_redirects: false,
    };
-   let response = phoenix_runtime::fetch::send_within(request, |next| next.starts_with("https://"))
+   let response = phoenix_runtime::fetch::send_within(request, |next| {
+      next.starts_with("https://") || phoenix_runtime::fetch::local_http(next)
+   })
       .map_err(|err| format!("Downloading the theme: {err}"))?;
    if !(200..300).contains(&response.status) {
       return Err(format!("Downloading the theme: HTTP {}", response.status));

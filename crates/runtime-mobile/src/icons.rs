@@ -210,31 +210,9 @@ pub fn install(home: &Path, hint: &str, manifest: &[u8]) -> Result<String, Strin
    Ok(name)
 }
 
-/// Whether `url` is plain http on this machine's local network, which needs
-/// no TLS.
-fn local_http(url: &str) -> bool {
-   let Some(rest) = url.strip_prefix("http://") else {
-      return false;
-   };
-   let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-   let host = authority.rsplit('@').next().unwrap_or(authority);
-   let host = host.split(':').next().unwrap_or(host);
-   if host.eq_ignore_ascii_case("localhost")
-      || host.rsplit('.').next().is_some_and(|domain| domain.eq_ignore_ascii_case("local"))
-   {
-      return true;
-   }
-   host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
-      match ip {
-         std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-         std::net::IpAddr::V6(v6) => v6.is_loopback(),
-      }
-   })
-}
-
 /// Downloads the icon pack at `url` and installs it.
 pub fn download(home: &Path, url: &str) -> Result<String, String> {
-   if !url.starts_with("https://") && !local_http(url) {
+   if !url.starts_with("https://") && !phoenix_runtime::fetch::local_http(url) {
       return Err("Icon pack links must use https, or http on the local network".to_owned());
    }
    let request = phoenix_runtime::fetch::Request {
@@ -245,7 +223,9 @@ pub fn download(home: &Path, url: &str) -> Result<String, String> {
       follow_redirects: false,
    };
    let response =
-      phoenix_runtime::fetch::send_within(request, |next| next.starts_with("https://") || local_http(next))
+      phoenix_runtime::fetch::send_within(request, |next| {
+         next.starts_with("https://") || phoenix_runtime::fetch::local_http(next)
+      })
       .map_err(|err| format!("Downloading the icon pack: {err}"))?;
    if !(200..300).contains(&response.status) {
       return Err(format!("Downloading the icon pack: HTTP {}", response.status));
