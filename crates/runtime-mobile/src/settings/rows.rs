@@ -276,6 +276,7 @@ pub fn slider_row(title: &str, value: u16, steps: u16, slot: Slot, press: Press)
       Vec::new(),
    );
    slider.press = Some(press);
+   slider.slot = Some(slot);
    let mut title = label(title, 16.0, 500, Color::Text.argb());
    title.slot = Some(slot);
    let mut root = column(6.0, vec![title, slider]);
