@@ -1,5 +1,7 @@
 //! Icon packs, following Valenced's icon rules: an icon is a packaged asset
-//! name or a size-capped `data:` URL, never a network fetch.
+//! name or a size-capped `data:` URL, never a network fetch. A pack names
+//! icons by Phoenix's own names or by Discord's React Native asset names,
+//! which resolve through the app's alias table where it ships one.
 
 use std::{
    collections::BTreeMap,
@@ -25,21 +27,40 @@ use phoenix_wire::Value;
 
 /// Longest accepted `data:` icon value, Valenced's limit.
 const MAX_DATA: usize = 128 * 1024;
+const CONFIG: &str = "icons.json";
+const MANIFEST: &str = "manifest.json";
+/// The app's table of Phoenix names to React Native asset paths.
+#[cfg(target_os = "android")]
+const ALIASES: &str = "assets/phoenix_fat_client_aliases.txt";
 
 /// The icons of the pack showing, by Phoenix icon name.
 static ICONS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 /// Whether the pack has any icon, so most batches skip the lock.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Every pack found, as the settings page lists them.
+static PACKS: Mutex<Vec<Pack>> = Mutex::new(Vec::new());
+/// The folder of the pack showing.
+static SHOWING: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(serde::Deserialize)]
 struct Manifest {
    #[serde(default)]
+   name:  String,
+   #[serde(default)]
    icons: BTreeMap<String, String>,
 }
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
 struct Config {
    active: Option<String>,
+}
+
+/// One installed pack.
+#[derive(Clone)]
+pub struct Pack {
+   pub folder: String,
+   pub name:   String,
+   pub icons:  usize,
 }
 
 /// Whether an icon pack is showing.
@@ -47,44 +68,200 @@ pub fn active() -> bool {
    ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Loads the pack `icons.json` names, or the first one.
+/// Every pack found, in folder order.
+pub fn packs() -> Vec<Pack> {
+   PACKS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
+}
+
+/// The folder of the pack showing, if one is.
+pub fn showing() -> Option<String> {
+   SHOWING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
+}
+
+/// Loads every pack, then the one `icons.json` names.
 pub fn load(home: &Path) {
    let root = home.join("icon-packs");
-   let chosen = active_name(home)
-      .map(|name| root.join(name))
-      .filter(|path| path.is_dir())
-      .or_else(|| first_pack(&root));
+   let found = std::fs::read_dir(&root)
+      .into_iter()
+      .flatten()
+      .flatten()
+      .filter_map(|entry| {
+         let path = entry.path();
+         path.is_dir().then_some(path)
+      })
+      .collect::<Vec<PathBuf>>();
+   let mut packs = Vec::new();
+   let mut manifests = BTreeMap::new();
+   for path in found {
+      let Some(folder) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+         continue;
+      };
+      let Ok(bytes) = std::fs::read(path.join(MANIFEST)) else {
+         continue;
+      };
+      let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
+         log::warn!("icons: {folder} has no readable {MANIFEST}");
+         continue;
+      };
+      packs.push(Pack {
+         folder: folder.to_owned(),
+         name:   if manifest.name.is_empty() {
+            folder.to_owned()
+         } else {
+            manifest.name.clone()
+         },
+         icons: manifest.icons.len(),
+      });
+      manifests.insert(folder.to_owned(), (path, manifest));
+   }
+   packs.sort_by(|a, b| a.folder.cmp(&b.folder));
+   *PACKS.lock().unwrap_or_else(PoisonError::into_inner) = packs;
+
+   let active = active_name(home).filter(|name| manifests.contains_key(name));
    let mut icons = BTreeMap::new();
-   if let Some(pack) = chosen
-      && let Ok(bytes) = std::fs::read(pack.join("manifest.json"))
-      && let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
-   {
-      for (name, value) in manifest.icons {
-         if let Some(icon) = resolve(&pack, &value) {
-            icons.insert(name, icon);
+   if let Some((path, manifest)) = active.as_ref().and_then(|name| manifests.get(name)) {
+      for (key, value) in &manifest.icons {
+         if let Some(icon) = resolve(path, value) {
+            for name in phoenix_names(key) {
+               icons.entry(name).or_insert_with(|| icon.clone());
+            }
          }
       }
    }
+   *SHOWING.lock().unwrap_or_else(PoisonError::into_inner) = active;
    ACTIVE.store(!icons.is_empty(), Ordering::Relaxed);
    *ICONS.lock().unwrap_or_else(PoisonError::into_inner) = icons;
 }
 
+/// Makes pack `folder` the showing one, or Discord's own icons for `None`.
+pub fn set_active(home: &Path, folder: Option<&str>) -> Result<(), String> {
+   let config = Config {
+      active: folder.map(str::to_owned),
+   };
+   let path = home.join(CONFIG);
+   let bytes = serde_json::to_vec(&config).map_err(|err| err.to_string())?;
+   std::fs::write(&path, bytes).map_err(|err| format!("Saving {}: {err}", path.display()))?;
+   load(home);
+   Ok(())
+}
+
 fn active_name(home: &Path) -> Option<String> {
-   let bytes = std::fs::read(home.join("icons.json")).ok()?;
+   let bytes = std::fs::read(home.join(CONFIG)).ok()?;
    serde_json::from_slice::<Config>(&bytes).ok()?.active
 }
 
-fn first_pack(root: &Path) -> Option<PathBuf> {
-   std::fs::read_dir(root)
-      .ok()?
-      .flatten()
-      .map(|entry| entry.path())
-      .filter(|path| path.is_dir())
-      .min()
+/// The Phoenix names a pack key stands for: its own name, or every alias
+/// entry ending in a React Native name, then the naming rule.
+fn phoenix_names(key: &str) -> Vec<String> {
+   if key.starts_with("ic_mana_") {
+      return vec![key.to_owned()];
+   }
+   let wanted = normalized(key);
+   let mut names = aliases()
+      .iter()
+      .filter(|(token, _)| token.ends_with(wanted.as_str()))
+      .map(|(_, name)| name.clone())
+      .collect::<Vec<_>>();
+   names.push(heuristic(key));
+   names.sort();
+   names.dedup();
+   names
 }
 
-/// A manifest value as the host can draw it, or `None` when it breaks
-/// Valenced's rules.
+/// `AccessibilityIcon` to `ic_mana_accessibility`, the naming both clients
+/// mostly share.
+fn heuristic(key: &str) -> String {
+   let mut words = Vec::new();
+   let mut word = String::new();
+   let mut upper = false;
+   for letter in key.chars() {
+      if !letter.is_ascii_alphanumeric() {
+         if !word.is_empty() {
+            words.push(std::mem::take(&mut word));
+         }
+         upper = false;
+      } else if letter.is_ascii_uppercase() && !upper && !word.is_empty() {
+         words.push(std::mem::take(&mut word));
+         word.push(letter.to_ascii_lowercase());
+         upper = true;
+      } else {
+         word.push(letter.to_ascii_lowercase());
+         upper = letter.is_ascii_uppercase();
+      }
+   }
+   if !word.is_empty() {
+      words.push(word);
+   }
+   words.retain(|word| word != "icon");
+   format!("ic_mana_{}", words.join("_"))
+}
+
+fn normalized(name: &str) -> String {
+   name
+      .chars()
+      .filter(char::is_ascii_alphanumeric)
+      .map(|letter| letter.to_ascii_lowercase())
+      .collect()
+}
+
+/// The app's alias table, normalized React Native path to Phoenix name.
+#[cfg(target_os = "android")]
+fn aliases() -> &'static BTreeMap<String, String> {
+   use std::sync::OnceLock;
+
+   static TABLE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+   TABLE.get_or_init(|| {
+      read_aliases().unwrap_or_else(|err| {
+         log::warn!("icons: {err}, React Native names fall back to the naming rule");
+         BTreeMap::new()
+      })
+   })
+}
+
+#[cfg(target_os = "android")]
+fn read_aliases() -> Result<BTreeMap<String, String>, String> {
+   use crate::host::{
+      Map,
+      base_apk,
+   };
+
+   let apk = base_apk().map_err(|err| err.to_string())?;
+   let map = Map::open(&apk).map_err(|err| err.to_string())?;
+   let records = patcher::zip::read_from(map.bytes()).map_err(|err| err.to_string())?;
+   let record = records
+      .iter()
+      .find(|record| record.name == ALIASES)
+      .ok_or_else(|| format!("{ALIASES} is not in the APK"))?;
+   let contents = record.contents(map.bytes()).map_err(|err| err.to_string())?;
+   let text = String::from_utf8_lossy(&contents);
+   let mut table = BTreeMap::new();
+   for line in text.lines() {
+      let mut words = line.split_whitespace();
+      let (Some(_kind), Some(name), Some(token)) = (words.next(), words.next(), words.next())
+      else {
+         continue;
+      };
+      if name.starts_with("ic_mana_") {
+         table.insert(token.to_owned(), name.to_owned());
+      }
+   }
+   Ok(table)
+}
+
+/// No alias table ships outside the Android app, so only the naming rule
+/// applies there.
+#[cfg(target_os = "ios")]
+fn aliases() -> &'static BTreeMap<String, String> {
+   static TABLE: BTreeMap<String, String> = BTreeMap::new();
+   &TABLE
+}
+
 fn resolve(pack: &Path, value: &str) -> Option<String> {
    if value.starts_with("data:") {
       return (value.len() <= MAX_DATA).then(|| value.to_owned());
@@ -122,7 +299,6 @@ fn resolve(pack: &Path, value: &str) -> Option<String> {
    }
 }
 
-/// Whether `value` starts with a URI scheme.
 fn has_scheme(value: &str) -> bool {
    value.find(':').is_some_and(|at| {
       at > 0

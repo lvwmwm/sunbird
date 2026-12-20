@@ -271,6 +271,7 @@ impl Settings {
          button_row("General", ICON_SETTINGS, Some(Press::OpenMain), true),
          button_row("Plugins", ICON_PLUGIN, Some(Press::OpenPlugins), true),
          button_row("Themes", ICON_THEMES, Some(Press::OpenThemes), true),
+         button_row("Icon packs", ICON_THEMES, Some(Press::OpenIcons), true),
          button_row("Plugin Catalog", ICON_FILE, Some(Press::OpenInstall), true),
          button_row("Updater", ICON_RELOAD, Some(Press::OpenUpdater), true),
          button_row("Console", ICON_CONSOLE, Some(Press::OpenConsole), true),

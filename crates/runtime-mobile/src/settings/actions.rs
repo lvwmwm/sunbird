@@ -256,6 +256,7 @@ fn press(pressed: Press) {
       },
       Press::ToggleChannel => toggle_channel(),
       Press::SetRadius(index, percent) => crate::themes::looks::set_radius(index, percent),
+      Press::SetIconPack(index) => set_icon_pack(index),
       Press::ToggleHideInstalled => {
          let mut settings = settings();
          settings.hide_installed = !settings.hide_installed;
@@ -274,6 +275,7 @@ fn press(pressed: Press) {
       | Press::OpenUpdater
       | Press::OpenImport(_)
       | Press::OpenThemes
+      | Press::OpenIcons
       | Press::OpenConsole
       | Press::OpenPlugin(_)
       | Press::OpenTheme(_)
@@ -320,6 +322,22 @@ fn import_list(picked: crate::picker::Picked) {
          log::error!("import plugin list: {err}");
          phoenix_runtime::toast(&format!("Import failed: {err}"));
       },
+   }
+}
+
+/// Shows icon pack `index`, or Discord's own icons, and keeps it for the
+/// next start.
+fn set_icon_pack(index: Option<usize>) {
+   let folder = index.and_then(|index| {
+      crate::icons::packs()
+         .get(index)
+         .map(|pack| pack.folder.clone())
+   });
+   let Some(home) = phoenix_runtime::state().map(|state| state.home.clone()) else {
+      return;
+   };
+   if let Err(err) = crate::icons::set_active(&home, folder.as_deref()) {
+      log::error!("icons: {err}");
    }
 }
 

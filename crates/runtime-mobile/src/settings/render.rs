@@ -36,6 +36,7 @@ use crate::settings::{
       plugins_sections,
       updater_sections,
    },
+   icon_packs,
    plugin::plugin_sections,
    themes,
    tree::{
@@ -336,6 +337,7 @@ impl Settings {
             ops.extend(self.rerender_all(None));
             ops
          },
+         Job::Press(Press::OpenIcons) => self.open_page(PageKind::Icons),
          Job::Press(Press::OpenThemes) => {
             self.theme_status = None;
             self.open_page(PageKind::Themes)
@@ -365,6 +367,7 @@ impl Settings {
             | Press::ToggleRemoteShell
             | Press::ToggleChannel
             | Press::ToggleTheme(_)
+            | Press::SetIconPack(_)
             | Press::ToggleHideInstalled),
          ) => self.rerender_all(Some(press)),
          Job::Press(Press::SetRadius(index, _)) => self.radius_ops(index),
@@ -449,6 +452,7 @@ impl Settings {
                |plugin| (plugin.name.clone(), plugin_sections(index, plugin)),
             )
          },
+         PageKind::Icons => ("Icon packs".to_owned(), icon_packs::sections()),
          PageKind::Themes => {
             (
                "Themes".to_owned(),

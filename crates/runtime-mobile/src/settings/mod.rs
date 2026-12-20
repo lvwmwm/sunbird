@@ -11,6 +11,7 @@ mod cards;
 mod code;
 mod console;
 mod haptics;
+mod icon_packs;
 mod pages;
 mod plugin;
 mod render;
@@ -141,6 +142,10 @@ enum Press {
    /// A progress bar's track, which reports its width for its fill's spring.
    Measure,
    OpenThemes,
+   /// The Icon packs page, and making pack `index` of
+   /// [`crate::icons::packs`] show, or Discord's own icons for `None`.
+   OpenIcons,
+   SetIconPack(Option<usize>),
    /// A theme's page, by its index in [`crate::themes::looks::list`].
    OpenTheme(usize),
    /// Shows a theme by the same index, or Discord's colors when it is showing.
@@ -177,6 +182,7 @@ enum PageKind {
    DiscordUpdate,
    Themes,
    Theme(usize),
+   Icons,
 }
 
 /// What the UI thread hands to the worker. UI ops must not be sent from the
