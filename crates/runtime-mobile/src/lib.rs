@@ -16,6 +16,7 @@ mod favorite_media;
 #[cfg(target_os = "ios")] mod foundation;
 #[cfg(target_os = "ios")] mod objc;
 mod host;
+mod icons;
 #[cfg(target_os = "android")] mod install;
 mod js;
 #[cfg(target_os = "android")] mod jvm;

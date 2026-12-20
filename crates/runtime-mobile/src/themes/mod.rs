@@ -138,7 +138,7 @@ fn scale_radii(ops: &mut [Op]) -> bool {
 
 /// `action` with the theme's radius scale applied to its batch.
 pub fn apply_batch(action: Action, batch: &[u8]) -> Action {
-   if radius() == 100 {
+   if radius() == 100 && !crate::icons::active() {
       return action;
    }
    match action {
@@ -152,7 +152,7 @@ pub fn apply_batch(action: Action, batch: &[u8]) -> Action {
 
 fn rewritten(batch: &[u8]) -> Option<Vec<u8>> {
    let mut ops = decode(batch).ok()?;
-   scale_radii(&mut ops).then(|| encode(&ops))
+   (scale_radii(&mut ops) | crate::icons::swap_icons(&mut ops)).then(|| encode(&ops))
 }
 
 pub fn themes_dir(home: &Path) -> PathBuf {
@@ -167,6 +167,7 @@ fn config_path(home: &Path) -> PathBuf {
 /// Phoenix at them. Runs once, before the guest's first render where it can:
 /// from the loader's constructor on Android, and ahead of the bridge on iOS.
 pub fn start(image: &'static Image<'static>, home: &Path) {
+   crate::icons::load(home);
    let began = Instant::now();
    let found = Tables::find(image);
    let located = began.elapsed();
