@@ -311,6 +311,7 @@ impl Settings {
             | Press::ExportList
             | Press::ImportList
             | Press::PickTheme
+            | Press::PickIcon
             | Press::OpenSite
             | Press::Measure
             | Press::CheckUpdates
@@ -330,12 +331,14 @@ impl Settings {
             | Press::ThemeParam(..),
          )
          | Job::Picked(_)
-         | Job::PickedTheme(_) => self.rerender_all(None),
-         Job::Press(Press::Submit(field @ (Field::Install | Field::ThemeUrl))) => {
+         | Job::PickedTheme(_)
+         | Job::PickedIcon(_) => self.rerender_all(None),
+         Job::Press(Press::Submit(field @ (Field::Install | Field::ThemeUrl | Field::IconUrl))) => {
             let mut ops = self.clear_ops(field);
             ops.extend(self.rerender_all(None));
             ops
          },
+         Job::Press(Press::OpenIconPack(index)) => self.open_page(PageKind::IconPack(index)),
          Job::Press(Press::OpenThemes) => {
             self.theme_status = None;
             self.open_page(PageKind::Themes)
@@ -365,11 +368,12 @@ impl Settings {
             | Press::ToggleRemoteShell
             | Press::ToggleChannel
             | Press::ToggleTheme(_)
+            | Press::SelectIconPack(_)
             | Press::ToggleHideInstalled),
          ) => self.rerender_all(Some(press)),
          Job::Press(Press::SetRadius(index, _)) => self.radius_ops(index),
          Job::Press(Press::Back) => self.close_top(),
-         Job::Press(Press::Uninstall(_) | Press::DeleteTheme(_)) => {
+         Job::Press(Press::Uninstall(_) | Press::DeleteTheme(_) | Press::DeleteIconPack(_)) => {
             let mut ops = self.close_top();
             ops.extend(self.rerender_all(None));
             ops
@@ -418,6 +422,7 @@ impl Settings {
          PageKind::Import(page) => {
             let status = match page {
                Import::Theme => &self.theme_status,
+               Import::Icons => &None,
                Import::Plugin | Import::Repositories => &self.install_status,
             };
             (page.title().to_owned(), page.sections(status.as_ref()))
@@ -449,6 +454,7 @@ impl Settings {
                |plugin| (plugin.name.clone(), plugin_sections(index, plugin)),
             )
          },
+         PageKind::IconPack(index) => themes::icon_pack_page(index),
          PageKind::Themes => {
             (
                "Themes".to_owned(),

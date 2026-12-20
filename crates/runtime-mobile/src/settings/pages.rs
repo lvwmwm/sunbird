@@ -110,6 +110,7 @@ impl Import {
       match self {
          Self::Plugin => "Install from a link",
          Self::Theme => "Import a theme",
+         Self::Icons => "Import an icon pack",
          Self::Repositories => "Repositories",
       }
    }
@@ -118,6 +119,7 @@ impl Import {
       let (field, hint, action) = match self {
          Self::Plugin => (Field::Install, "https://example.com/plugin.js", "Install"),
          Self::Theme => (Field::ThemeUrl, "https://.../name.theme.css", "Import"),
+         Self::Icons => (Field::IconUrl, "https://.../manifest.json", "Import"),
          Self::Repositories => {
             (
                Field::Repository,
@@ -142,11 +144,16 @@ impl Import {
       }
       form.push(button(action, Press::Submit(field)));
       let mut sections = vec![column(12.0, form)];
-      if self == Self::Theme {
+      if matches!(self, Self::Theme | Self::Icons) {
+         let press = if self == Self::Theme {
+            Press::PickTheme
+         } else {
+            Press::PickIcon
+         };
          sections.push(section("", vec![button_row(
             "Import a file",
             ICON_FILE,
-            Some(Press::PickTheme),
+            Some(press),
             false,
          )]));
       }
@@ -186,7 +193,7 @@ impl Import {
 
 pub(super) fn search_section(search: Search) -> Tree {
    let hint = if search == Search::Themes {
-      "Search themes"
+      "Search themes and icon packs"
    } else {
       "Search plugins"
    };
