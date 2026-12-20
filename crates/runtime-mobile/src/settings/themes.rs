@@ -102,17 +102,7 @@ pub fn sections(status: Option<&(String, i64)>) -> Vec<Tree> {
    let packs = crate::icons::packs();
    sections.push(section("Icon packs", Vec::new()));
    for (index, pack) in packs.iter().enumerate() {
-      let count = format!("{} icons", pack.icons);
-      let subtitle = [
-         pack.description.as_str(),
-         pack.author.as_str(),
-         pack.version.as_str(),
-         count.as_str(),
-      ]
-      .into_iter()
-      .filter(|part| !part.is_empty())
-      .collect::<Vec<_>>()
-      .join(" \u{00B7} ");
+      let subtitle = pack.description.clone();
       let row = switch_row_extra(
          pack.preview.as_deref(),
          &pack.name,

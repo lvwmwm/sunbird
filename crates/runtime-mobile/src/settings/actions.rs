@@ -95,6 +95,7 @@ const fn feedback(pressed: Press) -> bool {
          | Press::ToggleRemoteShell
          | Press::ToggleChannel
          | Press::ToggleTheme(_)
+         | Press::SelectIconPack(_)
          | Press::ThemeParam(..)
          | Press::ToggleHideInstalled
          | Press::OpenPlugin(_)
