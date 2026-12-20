@@ -367,7 +367,7 @@ impl Settings {
             | Press::ToggleTheme(_)
             | Press::ToggleHideInstalled),
          ) => self.rerender_all(Some(press)),
-         Job::Press(Press::SetRadius(index, percent)) => self.radius_ops(index, percent),
+         Job::Press(Press::SetRadius(index, _)) => self.radius_ops(index),
          Job::Press(Press::Back) => self.close_top(),
          Job::Press(Press::Uninstall(_) | Press::DeleteTheme(_)) => {
             let mut ops = self.close_top();
@@ -389,21 +389,26 @@ impl Settings {
       }
    }
 
-   /// Sets the radius row's own text to `percent`, without rebuilding the
-   /// page mid-drag.
-   fn radius_ops(&self, index: usize, percent: u16) -> Vec<Op> {
+   /// Sets the radius row's text and the slider's label to the value that
+   /// took, without rebuilding the page mid-drag.
+   fn radius_ops(&self, index: usize) -> Vec<Op> {
+      let Some(theme) = crate::themes::looks::list().into_iter().nth(index) else {
+         return Vec::new();
+      };
+      let value = text(&themes::radius_text(crate::themes::looks::radius(
+         &theme.file,
+      )));
       self
          .slots()
-         .find_map(|(id, slot)| (slot == Slot::Radius(index)).then_some(id))
-         .map_or_else(Vec::new, |id| {
-            vec![Op::Update {
-               id,
-               props: vec![(
-                  Prop::TEXT,
-                  text(&themes::radius_text(percent)),
-               )],
-            }]
+         .filter(|(_, slot)| *slot == Slot::Radius(index))
+         .map(|(id, _)| Op::Update {
+            id,
+            props: vec![
+               (Prop::TEXT, value.clone()),
+               (Prop::ACCESSIBILITY_LABEL, value.clone()),
+            ],
          })
+         .collect()
    }
 
    fn render(&self, kind: PageKind) -> (String, Vec<Tree>) {

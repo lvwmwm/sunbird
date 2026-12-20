@@ -127,7 +127,7 @@ impl Elements {
       root.insert_name(b"root");
       [&self.dark, &self.light].into_iter().find_map(|sheet| {
          sheet.rules.iter().find_map(|rule| {
-            if rule.target() != Target::Box || !root.contains(&rule.required) {
+            if rule.target() != Target::Box || rule.required != root {
                return None;
             }
             rule.props.iter().find_map(|prop| {

@@ -194,7 +194,10 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
                (*event == prop!("change").key())
                   .then(|| {
                      slider_value(payload).map(|value| {
-                        Job::Press(Press::SetRadius(index, value * super::RADIUS_STEP))
+                        Job::Press(Press::SetRadius(
+                           index,
+                           value.saturating_mul(super::RADIUS_STEP).min(200),
+                        ))
                      })
                   })
                   .flatten()
