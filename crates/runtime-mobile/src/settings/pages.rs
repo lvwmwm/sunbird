@@ -193,7 +193,7 @@ impl Import {
 
 pub(super) fn search_section(search: Search) -> Tree {
    let hint = if search == Search::Themes {
-      "Search themes"
+      "Search themes and icon packs"
    } else {
       "Search plugins"
    };

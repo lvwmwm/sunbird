@@ -51,7 +51,6 @@ use crate::{
 
 const ICON_DELETE: &str = "res://ic_mana_trash";
 
-#[expect(clippy::too_many_lines, reason = "the theme and icon pack lists")]
 pub fn sections(status: Option<&(String, i64)>) -> Vec<Tree> {
    let listed = looks::list();
    let active = looks::active_file();
@@ -99,14 +98,6 @@ pub fn sections(status: Option<&(String, i64)>) -> Vec<Tree> {
       ));
       sections.push(item);
    }
-   sections.push(empty_results(
-      if listed.is_empty() {
-         "No themes yet"
-      } else {
-         "No themes found"
-      },
-      ICON_THEMES,
-   ));
    let showing = crate::icons::showing();
    let packs = crate::icons::packs();
    sections.push(section("Icon packs", Vec::new()));
@@ -143,12 +134,12 @@ pub fn sections(status: Option<&(String, i64)>) -> Vec<Tree> {
       sections.push(item);
    }
    sections.push(empty_results(
-      if packs.is_empty() {
-         "No icon packs yet"
+      if listed.is_empty() && packs.is_empty() {
+         "No themes or icon packs yet"
       } else {
-         "No icon packs found"
+         "No themes or icon packs found"
       },
-      super::ICON_FILE,
+      ICON_THEMES,
    ));
    if let Some((message, color)) = status {
       let mut line = log_line(&[(message.clone(), *color)]);
