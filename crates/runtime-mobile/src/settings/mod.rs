@@ -233,8 +233,7 @@ enum Field {
 enum Slot {
    Input(Field),
    Log,
-   /// File and last confirmed value, so a failed write needs no reread.
-   Radius(Arc<str>, u16),
+   Radius(Arc<str>),
 }
 
 /// The Sunbird section in the Settings list.

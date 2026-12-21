@@ -388,36 +388,12 @@ impl Settings {
 
    fn radius_ops(&mut self, file: &str, slider: i32, percent: Option<u16>) -> Vec<Op> {
       let mut ops = Vec::new();
-      let Some(screen) = &mut self.screen else {
-         return ops;
-      };
-      for (id, slot) in screen.stack.iter_mut().flat_map(|page| &mut page.slots) {
-         let Slot::Radius(name, last) = slot else {
-            continue;
-         };
-         if name.as_ref() != file {
-            continue;
+      if let Some(screen) = &mut self.screen {
+         for page in &mut screen.stack {
+            if matches!(page.kind, PageKind::Theme(_)) {
+               themes::update_radius(&mut page.trees, file, slider, percent, &mut ops);
+            }
          }
-         let prop = if let Some(value) = percent {
-            *last = value;
-            let key = if *id == slider {
-               Prop::ACCESSIBILITY_LABEL
-            } else {
-               Prop::TEXT
-            };
-            (key, text(&themes::radius_text(value)))
-         } else if *id == slider {
-            (
-               Prop::VALUE,
-               Value::I32(i32::from(*last / super::RADIUS_STEP)),
-            )
-         } else {
-            continue;
-         };
-         ops.push(Op::Update {
-            id:    *id,
-            props: vec![prop],
-         });
       }
       ops
    }

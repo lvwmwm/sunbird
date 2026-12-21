@@ -182,7 +182,7 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
                Slot::Input(field) if *event == Prop::SUBMIT.key() => {
                   Some(Job::Press(Press::Submit(field)))
                },
-               Slot::Radius(file, _) if *event == prop!("change").key() => {
+               Slot::Radius(file) if *event == prop!("change").key() => {
                   slider_percent(payload).map(|value| Job::Radius(file, *node, Some(value)))
                },
                Slot::Log => continue,

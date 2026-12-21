@@ -58,10 +58,7 @@ pub fn radii(theme: Option<&ThemeSpec>, saved: Option<u16>) -> [u8; 2] {
       let resolved = spec.resolve(mode);
       if let Some(scale) = resolved.radius_scale {
          grid((scale * 100.0).round() as u16)
-      } else if matches!(
-         elements.get(resolved.mode).root_radius(),
-         Some(Len::Px(0.0) | Len::Dpx(0.0))
-      ) {
+      } else if elements.get(resolved.mode).root_radius() == Some(Len::Px(0.0)) {
          0
       } else {
          100
@@ -135,6 +132,10 @@ fn radius_respects_mode_variables_and_final_corners() {
       [100, 0]
    );
    assert_eq!(scales("#root::box { border-top-left-radius: 0 }"), [100; 2]);
+   assert_eq!(
+      scales("#root::box { border-radius: 0; border-top-left-radius: 0dpx }"),
+      [0; 2]
+   );
    assert_eq!(
       scales("#root::box { border-radius: 0; border-top-right-radius: 2px }"),
       [100; 2]

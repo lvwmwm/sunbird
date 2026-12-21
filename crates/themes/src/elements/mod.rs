@@ -76,7 +76,10 @@ impl Sheet {
          }
          for prop in rule.props.iter() {
             if let Prop::Edge(Edges::Radius, corner, len) = prop {
-               *corners.get_mut(usize::from(*corner))? = Some(*len);
+               *corners.get_mut(usize::from(*corner))? = Some(match len {
+                  Len::Dpx(0.0) => Len::Px(0.0),
+                  _ => *len,
+               });
             }
          }
       }

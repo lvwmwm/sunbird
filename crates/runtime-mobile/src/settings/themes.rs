@@ -7,7 +7,12 @@ use phoenix_themes::{
    Picked,
    mobile::Base,
 };
-use phoenix_ui_mobile::Prop;
+use phoenix_ui_mobile::{
+   Op,
+   Prop,
+   ViewKind,
+   get_prop,
+};
 use phoenix_wire::Value;
 use serde_json::Value as JsonValue;
 
@@ -143,7 +148,7 @@ pub fn theme_page(index: usize) -> (String, Vec<Tree>) {
       &radius_text(radius),
       radius / super::RADIUS_STEP,
       super::MAX_RADIUS / super::RADIUS_STEP,
-      Slot::Radius(theme.file.as_str().into(), radius),
+      Slot::Radius(theme.file.as_str().into()),
    )];
    sections.push(section("Theme settings", look_rows));
    sections.extend(param_sections(
@@ -166,9 +171,49 @@ pub fn theme_page(index: usize) -> (String, Vec<Tree>) {
    (theme.name, sections)
 }
 
-/// The radius row's own text, for its value `percent`.
-pub fn radius_text(percent: u16) -> String {
+fn radius_text(percent: u16) -> String {
    format!("Corner radius: {percent}%")
+}
+
+pub fn update_radius(
+   trees: &mut [Tree],
+   file: &str,
+   slider: i32,
+   percent: Option<u16>,
+   ops: &mut Vec<Op>,
+) {
+   for node in trees {
+      update_radius(&mut node.kids, file, slider, percent, ops);
+      if !matches!(&node.slot, Some(Slot::Radius(name)) if name.as_ref() == file) {
+         continue;
+      }
+      let control = node.kind == ViewKind::Slider;
+      let mut props = Vec::new();
+      if let Some(value) = percent {
+         let key = if control {
+            Prop::ACCESSIBILITY_LABEL
+         } else {
+            Prop::TEXT
+         };
+         let title = Value::Str(radius_text(value));
+         node.set(key, Some(title.clone()));
+         props.push((key, title));
+         if control {
+            let step = i32::from(value / super::RADIUS_STEP);
+            node.set(Prop::VALUE, Some(Value::I32(step)));
+         }
+      }
+      // Only echo a value to undo a failed drag or catch up a remounted slider.
+      if control
+         && (percent.is_none() || node.id != slider)
+         && let Some(value) = get_prop(&node.props, Prop::VALUE)
+      {
+         props.push((Prop::VALUE, value.clone()));
+      }
+      if !props.is_empty() {
+         ops.push(Op::Update { id: node.id, props });
+      }
+   }
 }
 
 /// Why theming is off, or a restart it waits on.
