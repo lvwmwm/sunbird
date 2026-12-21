@@ -61,6 +61,10 @@ pub fn remove_event_hook(id: u64) {
 /// Injects a raw view event (`phoenix.ui.dispatch`) straight to Phoenix's Rust
 /// guest.
 pub fn dispatch_event(node: i32, event: Key, payload: &Value) -> bool {
+   // Settings controls commit user preferences. Only the host may drive them.
+   if (crate::settings::FIRST_ID..FIRST_ID).contains(&node) {
+      return false;
+   }
    let frame = encode_view_event(node, event, payload);
    patches().resent.push(frame.clone());
    if !bridge::inject(&frame) {

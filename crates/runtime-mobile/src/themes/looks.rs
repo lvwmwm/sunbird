@@ -23,6 +23,7 @@ use phoenix_themes::{
    load_config,
    read_contained_theme,
    save_config,
+   store::read_config,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -61,13 +62,14 @@ fn config() -> ThemeConfig {
    })
 }
 
-fn save(config: &ThemeConfig) -> bool {
-   let Some(home) = home() else {
-      return false;
-   };
-   save_config(&super::config_path(&home), config)
-      .inspect_err(|err| log::warn!("themes: saving themes.json: {err}"))
-      .is_ok()
+fn edit(change: impl FnOnce(&mut ThemeConfig) -> bool) -> Result<ThemeConfig, String> {
+   let path = super::config_path(&home().ok_or("Sunbird has not started")?);
+   let mut config =
+      read_config(&path).map_err(|err| format!("Could not read themes.json: {err}"))?;
+   if change(&mut config) {
+      save_config(&path, &config).map_err(|err| format!("Could not save themes.json: {err}"))?;
+   }
+   Ok(config)
 }
 
 /// Shows `file` from the themes folder and saves it for the next start.
@@ -78,11 +80,10 @@ pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
       return Err(format!("theme {file} sets no colors"));
    }
    let mut held = held();
-   let mut config = config();
-   config.active = Some(file.to_owned());
-   if !save(&config) {
-      return Err("Could not save the active theme".to_owned());
-   }
+   let config = edit(|config| {
+      config.active = Some(file.to_owned());
+      true
+   })?;
    show(&config)?;
    *held = Some(Held {
       owner,
@@ -101,12 +102,15 @@ pub fn set_css(owner: Owner, css: &str) -> bool {
    let spec = ThemeSpec::parse_css(css);
    let active = spec.is_active();
    let mut held = held();
-   forget_saved();
+   let saved = forget_saved();
    if super::show(Some(&spec), None).is_err() {
       return false;
    }
    *held = Some(Held { owner, file: None });
    drop(held);
+   if saved.is_err() {
+      phoenix_runtime::toast("Could not clear the saved theme. It may return after restart.");
+   }
    crate::settings::repaint();
    active
 }
@@ -149,15 +153,20 @@ pub fn radius(file: &str) -> u16 {
 
 pub fn set_radius(file: &str, percent: u16) -> bool {
    let held = held();
-   let mut config = config();
-   config.looks.entry(file.to_owned()).or_default().radius = Some(percent);
-   if !save(&config) {
+   let Ok(config) = edit(|config| {
+      config.looks.entry(file.to_owned()).or_default().radius = Some(percent);
+      true
+   }) else {
       drop(held);
       phoenix_runtime::toast("Could not save the corner radius");
       return false;
-   }
+   };
    if showing(held.as_ref(), &config) == Some(file) && super::ready().is_ok() {
+      let previous = super::radius();
       super::set_radius(None, Some(percent));
+      if previous != percent {
+         super::live::redraw_radius();
+      }
    }
    drop(held);
    true
@@ -172,13 +181,19 @@ pub fn picked(file: &str) -> Picked {
 /// when empty, and shows them when `file` is the theme showing.
 pub fn set_picked(file: &str, picked: Picked) {
    let held = held();
-   let mut config = config();
-   if picked.is_empty() {
-      config.settings.remove(file);
-   } else {
-      config.settings.insert(file.to_owned(), picked);
-   }
-   if save(&config) && showing(held.as_ref(), &config) == Some(file) {
+   let Ok(config) = edit(|config| {
+      if picked.is_empty() {
+         config.settings.remove(file);
+      } else {
+         config.settings.insert(file.to_owned(), picked);
+      }
+      true
+   }) else {
+      drop(held);
+      phoenix_runtime::toast("Could not save the theme settings");
+      return;
+   };
+   if showing(held.as_ref(), &config) == Some(file) {
       let _ = show(&config);
    }
 }
@@ -190,12 +205,16 @@ pub fn quick_css() -> String {
 /// Brings back Discord's colors, or quick CSS alone, and forgets the saved
 /// theme.
 pub fn clear() {
-   clear_held(&mut held());
+   let result = clear_held(&mut held());
+   if let Err(err) = result {
+      phoenix_runtime::toast(&err);
+   }
 }
 
-fn clear_held(held: &mut Option<Held>) {
+fn clear_held(held: &mut Option<Held>) -> Result<(), String> {
+   let config = forget_saved()?;
    *held = None;
-   let _ = show(&forget_saved());
+   show(&config)
 }
 
 fn show(config: &ThemeConfig) -> Result<(), String> {
@@ -205,19 +224,18 @@ fn show(config: &ThemeConfig) -> Result<(), String> {
    Ok(())
 }
 
-fn forget_saved() -> ThemeConfig {
-   let mut config = config();
-   if config.active.take().is_some() {
-      save(&config);
-   }
-   config
+fn forget_saved() -> Result<ThemeConfig, String> {
+   edit(|config| config.active.take().is_some())
 }
 
 /// Clears the theme where `owner` set it last.
 pub fn release(owner: &Owner) {
    let mut held = held();
-   if held.as_ref().is_some_and(|held| &held.owner == owner) {
-      clear_held(&mut held);
+   if held.as_ref().is_some_and(|held| &held.owner == owner)
+      && let Err(err) = clear_held(&mut held)
+   {
+      drop(held);
+      phoenix_runtime::toast(&err);
    }
 }
 
@@ -266,10 +284,12 @@ pub fn download(url: &str) -> Result<String, String> {
 
 /// Deletes `file`, clearing it first when it is showing.
 pub fn delete(file: &str) -> Result<String, String> {
-   if active_file().as_deref() == Some(file) {
-      clear();
+   let mut held = held();
+   if showing(held.as_ref(), &config()) == Some(file) {
+      clear_held(&mut held)?;
    }
    import::delete(&themes_dir(), file).map_err(|err| err.to_string())?;
+   drop(held);
    Ok(format!("Deleted {file}"))
 }
 

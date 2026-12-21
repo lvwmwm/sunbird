@@ -76,7 +76,7 @@ use crate::{
    },
 };
 
-const FIRST_ID: i32 = 0x5000_0000;
+pub const FIRST_ID: i32 = 0x5000_0000;
 /// The host drops motion slots at or above 65536, and Rust counts its own up
 /// from 0, so phoenix takes them downward from the top.
 const SLOT_END: i32 = 1 << 16;

@@ -150,10 +150,15 @@ pub fn list_themes(dir: &Path) -> Vec<InstalledTheme> {
 /// Reads `themes.json`, returning defaults when missing or unreadable.
 #[must_use]
 pub fn load_config(path: &Path) -> ThemeConfig {
+   read_config(path).unwrap_or_default()
+}
+
+/// Edits must not replace an unreadable configuration with defaults.
+pub fn read_config(path: &Path) -> io::Result<ThemeConfig> {
    match fs::read_to_string(path) {
-      Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-      Err(err) if err.kind() == ErrorKind::NotFound => ThemeConfig::default(),
-      Err(_) => ThemeConfig::default(),
+      Ok(raw) => serde_json::from_str(&raw).map_err(Into::into),
+      Err(err) if err.kind() == ErrorKind::NotFound => Ok(ThemeConfig::default()),
+      Err(err) => Err(err),
    }
 }
 
@@ -480,6 +485,17 @@ mod tests {
       assert!(load_active_spec(&themes_dir, &cfg).is_none());
 
       let _ = fs::remove_dir_all(&dir);
+   }
+
+   #[test]
+   fn editing_distinguishes_a_missing_config_from_a_broken_one() {
+      let dir = temp_dir("read-config");
+      let path = dir.join("themes.json");
+      assert_eq!(read_config(&path).expect("new config"), ThemeConfig::default());
+      fs::write(&path, "{").expect("broken config");
+      assert!(read_config(&path).is_err());
+      assert_eq!(load_config(&path), ThemeConfig::default());
+      let _ = fs::remove_dir_all(dir);
    }
 
    #[test]

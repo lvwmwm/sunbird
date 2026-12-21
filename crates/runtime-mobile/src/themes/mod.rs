@@ -282,7 +282,9 @@ pub fn painted(name: &str) -> Option<u32> {
 
 /// A UI batch went to the host.
 pub fn rendered() {
-   live::rendered();
+   if let Some(Ok(tables)) = TABLES.get() {
+      live::rendered(tables);
+   }
 }
 
 /// The host's names loaded, which sending `@appearance` waits on.
