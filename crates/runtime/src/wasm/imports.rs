@@ -49,7 +49,6 @@ use wasmtime::component::{
 
 use crate::{
    ButtonSpec,
-   Picker,
    Choice,
    Chosen,
    Control,
@@ -61,9 +60,11 @@ use crate::{
    PageControl,
    PanelButtonSpec,
    PanelSpec,
+   Picker,
    ProgressSpec,
    Setting,
    ShortcutSpec,
+   SoundSource,
    Tweak,
    UiRefusal,
    discord::{
@@ -104,6 +105,7 @@ use crate::{
             discord_write,
             gateway,
             gateway_send,
+            global_shortcuts,
             host,
             http,
             log as guest_log,
@@ -111,6 +113,7 @@ use crate::{
             native,
             rewrite,
             settings,
+            sounds,
             storage,
             stores,
             tweaks,
@@ -1297,6 +1300,19 @@ impl Drop for SendHook {
    }
 }
 
+/// A message [`crate::local`] added for a plugin, deleted as the plugin drops it.
+pub struct LocalMessage {
+   target:  Destination,
+   channel: String,
+   id:      String,
+}
+
+impl Drop for LocalMessage {
+   fn drop(&mut self) {
+      let _ = crate::local::delete_for(&self.channel, &self.id, Some(self.target));
+   }
+}
+
 impl messages::Host for Guest {
    fn hook_send(&mut self, tag: u32) -> wasmtime::Result<Resource<SendHook>> {
       let id = next_id();
@@ -1314,6 +1330,118 @@ impl messages::Host for Guest {
 
    fn hook_sticker_picks(&mut self, tag: u32) -> wasmtime::Result<Resource<PickHook>> {
       self.hook_picks(Picker::Sticker, tag)
+   }
+
+   fn is_preview(&mut self) -> bool {
+      PREVIEWING.get()
+   }
+
+   fn composer_text(&mut self) -> Option<String> {
+      if self.blocking {
+         return None;
+      }
+      crate::platform()?.composer_text()
+   }
+
+   fn show_local(
+      &mut self,
+      place: Place,
+      text: String,
+      author: String,
+   ) -> wasmtime::Result<Option<Resource<LocalMessage>>> {
+      let Some(channel) = place.channel.map(|id| id.to_string()) else {
+         return Ok(None);
+      };
+      // A composer has no source gateway event to identify a store among several.
+      let Some(front) = crate::account::current_user() else {
+         return Ok(None);
+      };
+      let target = Destination { front, store: None };
+      if !target.active() {
+         return Ok(None);
+      }
+      let guild = place.guild.map(|id| id.to_string());
+      let embeds = RawValue::from_string("[]".to_owned())?;
+      let options = crate::local::Options {
+         author:   &author,
+         guild_id: guild.as_deref(),
+         embeds:   &embeds,
+      };
+      let Some(id) = crate::local::add_for(&channel, &text, &options, Some(target)) else {
+         return Ok(None);
+      };
+      Ok(Some(self.table.push(LocalMessage {
+         target,
+         channel,
+         id,
+      })?))
+   }
+}
+
+impl<T: Send> messages::HostWithStore<T> for HasSelf<Guest> {
+   async fn sent_as(accessor: &Accessor<T, Self>, place: Place, text: String) -> Option<String> {
+      if accessor.with(|mut access| access.get().blocking) {
+         return None;
+      }
+      let channel = place.channel?.to_string();
+      off_thread(&owner(accessor), move || rehearse_send(&channel, text))
+         .await
+         .flatten()
+   }
+}
+
+thread_local! {
+   // Blocking send and request hooks run on the calling thread.
+   #[cfg_attr(target_os = "android", allow(
+      clippy::missing_const_for_thread_local,
+      reason = "Android Clippy flags the already const thread-local initializer"
+   ))]
+   static PREVIEWING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `text` sent in `channel` goes out as: past the send hooks, then as
+/// the message Discord would post past the request hooks. Blocks on each
+/// plugin with a hook, so call it off Discord's UI threads.
+#[must_use]
+pub fn rehearse_send(channel: &str, text: String) -> Option<String> {
+   PREVIEWING.set(true);
+   let result = preview_body(channel, text);
+   PREVIEWING.set(false);
+   result
+}
+
+fn preview_body(channel: &str, mut text: String) -> Option<String> {
+   #[derive(serde::Serialize)]
+   struct Draft<'a> {
+      content: &'a str,
+      nonce:   String,
+      tts:     bool,
+      flags:   u32,
+   }
+   #[derive(serde::Deserialize)]
+   struct Posted {
+      content: String,
+   }
+   if let Some(engine) = crate::engine() {
+      text = engine.with(|ctx| crate::js::messages::intercept_text(&ctx, channel, text))?;
+   }
+   let text = on_send(text, Some(channel))?;
+   let draft = serde_json::to_vec(&Draft {
+      content: &text,
+      nonce:   next_id().to_string(),
+      tts:     false,
+      flags:   0,
+   })
+   .ok()?;
+   let path = format!("/channels/{channel}/messages");
+   let posted = crate::discord::rehearse_request(&path, draft)?;
+   Some(serde_json::from_slice::<Posted>(&posted).ok()?.content)
+}
+
+impl messages::HostLocalMessage for Guest {
+   fn drop(&mut self, message: Resource<LocalMessage>) -> wasmtime::Result<()> {
+      self.table.delete(message)?;
+      Ok(())
    }
 }
 
@@ -1543,6 +1671,21 @@ impl discord::Host for Guest {
    ) -> wasmtime::Result<Resource<Interceptor>> {
       self.watch(tag, route, false, false)
    }
+
+   fn last_share(&mut self) -> Option<discord::Share> {
+      let share = crate::platform()?.last_share()?;
+      Some(discord::Share {
+         source: share.source,
+         sound:  share.sound,
+      })
+   }
+}
+
+fn share_source(source: crate::ShareSource) -> discord::ShareSource {
+   discord::ShareSource {
+      id:   source.id,
+      name: source.name,
+   }
 }
 
 impl discord::HostInterceptor for Guest {
@@ -1653,6 +1796,41 @@ impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
       .await
       .ok_or(discord::FavoritesError::Network)?
    }
+
+   async fn share_sources(accessor: &Accessor<T, Self>) -> Result<discord::GoLiveSources, String> {
+      off_thread(&owner(accessor), || {
+         let sources = crate::platform()
+            .ok_or(crate::discord::DiscordError::NotStarted)
+            .and_then(crate::Platform::share_sources)
+            .map_err(|err| err.to_string())?;
+         Ok(discord::GoLiveSources {
+            screens:      sources.screens.into_iter().map(share_source).collect(),
+            cameras:      sources.cameras.into_iter().map(share_source).collect(),
+            front_window: sources.front_window.map(share_source),
+         })
+      })
+      .await
+      .ok_or("no thread")?
+   }
+}
+
+async fn voice_action<T: Send>(
+   accessor: &Accessor<T, HasSelf<Guest>>,
+   name: &str,
+   run: impl FnOnce(&dyn crate::Platform) -> Result<(), crate::discord::DiscordError> + Send + 'static,
+) -> Result<(), String> {
+   // A blocking hook holds up the UI thread the action runs on.
+   if accessor.with(|mut access| access.get().blocking) {
+      return Err(format!("{name} can't run from a blocking hook"));
+   }
+   off_thread(&owner(accessor), move || {
+      crate::platform()
+         .ok_or(crate::discord::DiscordError::NotStarted)
+         .and_then(run)
+         .map_err(|err| err.to_string())
+   })
+   .await
+   .ok_or("no thread")?
 }
 
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
@@ -1727,18 +1905,22 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
          discord_write::VoiceAction::ToggleDeafen => crate::VoiceAction::ToggleDeafen,
          discord_write::VoiceAction::Leave => crate::VoiceAction::Leave,
       };
-      // A blocking hook holds up the UI thread the action runs on.
-      if accessor.with(|mut access| access.get().blocking) {
-         return Err("voice can't run from a blocking hook".to_owned());
-      }
-      off_thread(&owner(accessor), move || {
-         crate::platform()
-            .ok_or(crate::discord::DiscordError::NotStarted)
-            .and_then(|platform| platform.voice(asked))
-            .map_err(|err| err.to_string())
+      voice_action(accessor, "voice", move |p| p.voice(asked)).await
+   }
+
+   async fn share_screen(
+      accessor: &Accessor<T, Self>,
+      source: String,
+      sound: Option<bool>,
+   ) -> Result<(), String> {
+      voice_action(accessor, "share-screen", move |p| {
+         p.share_screen(&source, sound)
       })
       .await
-      .ok_or("no thread")?
+   }
+
+   async fn stop_stream(accessor: &Accessor<T, Self>, key: String) -> Result<(), String> {
+      voice_action(accessor, "stop-stream", move |p| p.stop_stream(&key)).await
    }
 
    async fn authorize(
@@ -2276,10 +2458,12 @@ const fn panel_look(panel: &ui::FloatingPanel) -> crate::platform::FloatingPanel
 pub enum Mounted {
    Button(u64),
    Shortcut(u64),
+   GlobalShortcut(u64),
    DoubleTap(u64),
    VoiceJoin(u64),
    Click(u64),
    Lens(u64),
+   Edited(u64),
    Page(u64),
    FolderIcon(u64),
 }
@@ -2305,10 +2489,17 @@ impl Drop for Mounted {
                platform.remove_shortcut(id);
             }
          },
+         Self::GlobalShortcut(id) => {
+            lock(&MOUNTS).remove(&id);
+            if let Some(platform) = crate::platform() {
+               platform.remove_global_shortcut(id);
+            }
+         },
          Self::DoubleTap(id) => actions::remove_tap(id),
          Self::VoiceJoin(id) => actions::remove_voice_join(id),
          Self::Click(id) => actions::remove_click(id),
          Self::Lens(id) => actions::remove_lens(id),
+         Self::Edited(id) => actions::remove_edited(id),
          Self::Page(id) => pages::close(id),
          Self::FolderIcon(id) => {
             if let Some(platform) = crate::platform() {
@@ -2342,6 +2533,34 @@ impl tweaks::Host for Guest {
    }
 }
 
+impl sounds::Host for Guest {
+   fn names(&mut self) -> Result<Vec<String>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      platform.sounds().map_err(refusal)
+   }
+
+   fn silence(&mut self, name: String) -> Result<Resource<Held>, ui::UiError> {
+      self.replace_sound(&name, SoundSource::Silence)
+   }
+
+   fn use_imported(&mut self, name: String) -> Result<Resource<Held>, ui::UiError> {
+      self.replace_sound(&name, SoundSource::Imported)
+   }
+}
+
+impl<T: Send> sounds::HostWithStore<T> for HasSelf<Guest> {
+   async fn import_file(accessor: &Accessor<T, Self>, name: String) -> Result<bool, ui::UiError> {
+      let plugin = owner(accessor);
+      let owner = plugin.name.clone();
+      off_thread(&plugin, move || {
+         let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+         platform.import_sound(&owner, &name).map_err(refusal)
+      })
+      .await
+      .unwrap_or(Err(ui::UiError::Failed))
+   }
+}
+
 impl tweaks::HostHeld for Guest {
    fn drop(&mut self, held: Resource<Held>) -> wasmtime::Result<()> {
       self.table.delete(held)?;
@@ -2355,6 +2574,11 @@ impl Guest {
       match hold {
          settings::Hold::Tweak(name) => {
             let tweak = name.parse::<Tweak>().map_err(|()| ui::UiError::NotFoundInThisBuild)?;
+            if tweak == Tweak::NoDeleteConfirm
+               && !self.plugin.permissions.allows(Permission::DiscordWrite)
+            {
+               return Err(ui::UiError::Refused);
+            }
             platform.take(&self.plugin.name, tweak)
          },
          settings::Hold::Hide(id) => platform.hide(&self.plugin.name, id),
@@ -2429,6 +2653,18 @@ impl Guest {
             Err(err) => log::warn!("[{}] shortcut {key}: {err:?}", self.plugin.name),
          }
       }
+   }
+
+   fn replace_sound(
+      &mut self,
+      name: &str,
+      source: SoundSource,
+   ) -> Result<Resource<Held>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let holding = platform
+         .replace_sound(&self.plugin.name, name, source)
+         .map_err(refusal)?;
+      self.held(holding)
    }
 
    fn held(&mut self, holding: Holding) -> Result<Resource<Held>, ui::UiError> {
@@ -2755,10 +2991,11 @@ fn button_of(node: &NodeData) -> Option<ButtonSpec> {
       })
       .collect();
    Some(ButtonSpec {
-      label:    button.label.clone(),
-      icon:     button.icon.clone().map(IconSpec::from),
-      style:    button.style.into(),
-      active:   button.active,
+      label: button.label.clone(),
+      icon: button.icon.clone().map(IconSpec::from),
+      style: button.style.into(),
+      active: button.active,
+      color: node.color,
       disabled: button.disabled,
       menu,
    })
@@ -2912,6 +3149,14 @@ impl ui::HostNode for Guest {
       self.update_made(&node, Made::Segmented(select))
    }
 
+   fn create_tabs(&mut self, tag: u32, select: ui::Select) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Tabs, Made::Tabs(select))
+   }
+
+   fn update_tabs(&mut self, node: Resource<Node>, select: ui::Select) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Tabs(select))
+   }
+
    fn create_radio(
       &mut self,
       tag: u32,
@@ -2954,6 +3199,19 @@ impl ui::HostNode for Guest {
 
    fn create_hover_row(&mut self, tag: u32) -> Result<Resource<Node>, ui::UiError> {
       self.create_control(tag, PageControl::HoverRow, Made::HoverRow)
+   }
+
+   fn create_panes(
+      &mut self,
+      tag: u32,
+      width: u32,
+      height: u32,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Panes, Made::Panes { width, height })
+   }
+
+   fn create_context_menu(&mut self, tag: u32) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::ContextMenu, Made::ContextMenu)
    }
 
    fn create_server_icon(
@@ -3009,6 +3267,22 @@ impl ui::HostNode for Guest {
       self.update_made(&node, Made::Range(range))
    }
 
+   fn set_active_color(
+      &mut self,
+      node: Resource<Node>,
+      color: Option<u32>,
+   ) -> Result<(), ui::UiError> {
+      let tree = self.tree(&node)?;
+      let mut data = lock(&tree);
+      if !matches!(data.component(), Some(ui::Component::Button(_))) {
+         return Err(ui::UiError::WrongKind);
+      }
+      data.color = color.map(|rgb| 0xFF00_0000 | rgb);
+      drop(data);
+      update_mounted(&tree);
+      Ok(())
+   }
+
    fn set_code_highlight(&mut self, node: Resource<Node>, enabled: bool) -> Result<(), ui::UiError> {
       let tree = self.tree(&node)?;
       let mut data = lock(&tree);
@@ -3044,6 +3318,58 @@ impl ui::HostMounted for Guest {
    fn drop(&mut self, mounted: Resource<Mounted>) -> wasmtime::Result<()> {
       self.table.delete(mounted)?;
       Ok(())
+   }
+}
+
+impl Guest {
+   fn mount_shortcut(
+      &mut self,
+      tag: u32,
+      shortcut: ui::Shortcut,
+      global: bool,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      if shortcut.key.is_empty()
+         || (global && shortcut.key.len() > 32)
+         || (!global && !shortcut.ctrl && !shortcut.alt)
+      {
+         return Err(ui::UiError::Invalid);
+      }
+      let id = next_id();
+      let spec = ShortcutSpec {
+         key:   if global {
+            shortcut.key.to_lowercase()
+         } else {
+            shortcut.key
+         }
+         .into(),
+         ctrl:  shortcut.ctrl,
+         shift: shortcut.shift,
+         alt:   shortcut.alt,
+      };
+      let mounted = if global {
+         platform.add_global_shortcut(id, spec).map_err(refusal)?;
+         Mounted::GlobalShortcut(id)
+      } else {
+         platform.add_shortcut(id, spec).map_err(refusal)?;
+         Mounted::Shortcut(id)
+      };
+      lock(&MOUNTS).insert(id, Mount {
+         session: self.session.clone(),
+         tag,
+         placed: None,
+      });
+      self.table.push(mounted).map_err(|_| ui::UiError::Failed)
+   }
+}
+
+impl global_shortcuts::Host for Guest {
+   fn add_shortcut(
+      &mut self,
+      tag: u32,
+      shortcut: ui::Shortcut,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      self.mount_shortcut(tag, shortcut, true)
    }
 }
 
@@ -3107,28 +3433,7 @@ impl ui::Host for Guest {
       tag: u32,
       shortcut: ui::Shortcut,
    ) -> Result<Resource<Mounted>, ui::UiError> {
-      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
-      if shortcut.key.is_empty() || (!shortcut.ctrl && !shortcut.alt) {
-         return Err(ui::UiError::Invalid);
-      }
-      let id = next_id();
-      platform
-         .add_shortcut(id, ShortcutSpec {
-            key: shortcut.key.into(),
-            ctrl: shortcut.ctrl,
-            shift: shortcut.shift,
-            alt: shortcut.alt,
-         })
-         .map_err(refusal)?;
-      lock(&MOUNTS).insert(id, Mount {
-         session: self.session.clone(),
-         tag,
-         placed: None,
-      });
-      self
-         .table
-         .push(Mounted::Shortcut(id))
-         .map_err(|_| ui::UiError::Failed)
+      self.mount_shortcut(tag, shortcut, false)
    }
 
    fn add_double_tap(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
@@ -3225,6 +3530,15 @@ impl ui::Host for Guest {
       self
          .table
          .push(Mounted::Lens(id))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn add_edited_click(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      let id = next_id();
+      actions::add_edited(id, self.session.clone(), tag)?;
+      self
+         .table
+         .push(Mounted::Edited(id))
          .map_err(|_| ui::UiError::Failed)
    }
 
@@ -3327,6 +3641,14 @@ impl ui::Host for Guest {
       self.add_action(tag, action)
    }
 
+   fn add_message_button(
+      &mut self,
+      tag: u32,
+      action: ui::MessageAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_message_button(tag, action)
+   }
+
    fn add_menu_action(
       &mut self,
       tag: u32,
@@ -3349,6 +3671,14 @@ impl ui::Host for Guest {
       rows: Vec<ui::Completion>,
    ) -> Result<Resource<crate::wasm::completions::Completions>, ui::UiError> {
       self.add_completions(rows)
+   }
+
+   fn add_message_fold(
+      &mut self,
+      one: String,
+      other: String,
+   ) -> Result<Resource<crate::wasm::folds::Fold>, ui::UiError> {
+      self.add_message_fold(one, other)
    }
 
    fn current_place(&mut self) -> Place {
@@ -3414,6 +3744,24 @@ impl ui::Host for Guest {
          .ok_or(ui::UiError::NotOnThisPlatform)?
          .open_url(&url)
          .map_err(refusal)
+   }
+
+   fn open_image(&mut self, url: String) -> Result<(), ui::UiError> {
+      // `image` also lets through what is not on the web.
+      if !url.starts_with("https://") || !self.plugin.permissions.image(&url) {
+         return Err(ui::UiError::Refused);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .open_image(&url)
+         .map_err(refusal)
+   }
+
+   fn discord_texts(&mut self, asked: Vec<(String, String)>) -> Vec<String> {
+      match crate::platform() {
+         Some(platform) => platform.discord_texts(&asked),
+         None => asked.into_iter().map(|(_, english)| english).collect(),
+      }
    }
 }
 

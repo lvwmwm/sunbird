@@ -454,10 +454,14 @@ mod tests {
          active:    Some("dracula.theme.css".to_owned()),
          quick_css: "--accent-color: #bd93f9;".to_owned(),
          settings:  BTreeMap::new(),
-         looks:     BTreeMap::new(),
+         looks:     BTreeMap::from([("dracula.theme.css".to_owned(), LookSettings {
+            radius: Some(0),
+         })]),
       };
       save_config(&cfg_path, &cfg).expect("save");
       let loaded = load_config(&cfg_path);
+      assert_eq!(loaded.radius("dracula.theme.css"), 0);
+      assert_eq!(loaded.radius("other.theme.css"), 100);
       assert_eq!(loaded, cfg);
 
       let spec = load_active_spec(&themes_dir, &loaded).expect("active spec");

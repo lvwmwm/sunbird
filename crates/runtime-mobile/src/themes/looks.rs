@@ -14,9 +14,6 @@ use std::{
 use phoenix_themes::{
    Param,
    Picked,
-   elements::{
-      props::Len,
-   },
    ThemeConfig,
    ThemeSpec,
    import,
@@ -62,13 +59,9 @@ fn save(config: &ThemeConfig) -> bool {
    let Some(home) = home() else {
       return false;
    };
-   match save_config(&super::config_path(&home), config) {
-      Ok(()) => true,
-      Err(err) => {
-         log::warn!("themes: saving themes.json: {err}");
-         false
-      },
-   }
+   save_config(&super::config_path(&home), config)
+      .inspect_err(|err| log::warn!("themes: saving themes.json: {err}"))
+      .is_ok()
 }
 
 /// Shows `file` from the themes folder and saves it for the next start.
@@ -80,13 +73,14 @@ pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
    }
    let mut config = config();
    config.active = Some(file.to_owned());
-   save(&config);
+   if !save(&config) {
+      return Err("Could not save the active theme".to_owned());
+   }
    hold(Some(Held {
       owner,
       file: Some(file.to_owned()),
    }));
-   show(load_active_spec(&themes_dir(), &config).as_slice());
-   Ok(())
+   show(&config)
 }
 
 /// Shows `css` until something replaces it. Returns whether it themes
@@ -99,7 +93,10 @@ pub fn set_css(owner: Owner, css: &str) -> bool {
    let active = spec.is_active();
    forget_saved();
    hold(Some(Held { owner, file: None }));
-   show(&[spec]);
+   if super::show(Some(&spec), None).is_err() {
+      return false;
+   }
+   crate::settings::repaint();
    active
 }
 
@@ -113,68 +110,44 @@ pub fn owns_file(owner: &Owner) -> bool {
 
 /// Reads the active file again, for a plugin that edited it.
 pub fn reload() -> Result<(), String> {
-   let config = config();
-   let layers = load_active_spec(&themes_dir(), &config);
-   super::apply_looks(&config, layers.as_slice());
-   super::show(layers.as_slice()).map_err(|off| off.to_string())?;
-   crate::settings::repaint();
-   Ok(())
+   show(&config())
 }
 
-/// `file`'s radius scale in percent: the saved one, else the theme's own.
+pub(super) fn saved_radius(config: &ThemeConfig) -> Option<u16> {
+   config
+      .active
+      .as_deref()
+      .and_then(|file| config.look(file).radius)
+}
+
+/// The active theme includes Quick CSS. Other themes preview their own
+/// settings.
 pub fn radius(file: &str) -> u16 {
-   let config = config();
-   if let Some(radius) = config.look(file).radius {
-      return grid(radius);
-   }
-   let Ok(raw) = read_contained_theme(&themes_dir(), file) else {
-      return 100;
-   };
-   let Ok(spec) = ThemeSpec::parse_file(file, &raw) else {
-      return 100;
-   };
-   grid(spec_radius(&spec).unwrap_or(100))
-}
-
-/// `percent` on the radius slider's step grid, 0 to 200.
-pub(super) fn grid(percent: u16) -> u16 {
-   let step = crate::settings::RADIUS_STEP;
-   ((percent.min(200) + step / 2) / step) * step
-}
-
-/// What `spec` itself asks for as a radius percent: its `--radius-scale`, or
-/// 0 when it squares every box.
-pub(super) fn spec_radius(spec: &ThemeSpec) -> Option<u16> {
-   if let Some(scale) = spec.radius_scale {
-      return Some(percent(scale));
-   }
-   match spec.elements().root_radius() {
-      Some(Len::Px(0.0)) => Some(0),
-      _ => None,
-   }
-}
-
-/// A radius scale as a whole percent.
-#[expect(
-   clippy::cast_possible_truncation,
-   clippy::cast_sign_loss,
-   reason = "a theme's radius scale is 0 to 2.5"
-)]
-pub(super) fn percent(scale: f32) -> u16 {
-   (scale * 100.0).round() as u16
-}
-
-/// Sets theme `index`'s radius scale, which applies to what draws next.
-pub fn set_radius(index: usize, percent: u16) {
-   let Some(theme) = list().into_iter().nth(index) else {
-      return;
-   };
    let mut config = config();
-   config.looks.entry(theme.file).or_default().radius = Some(percent.min(200));
-   if !save(&config) {
-      return;
+   if showing(&config).as_deref() == Some(file) && super::ready().is_ok() {
+      return super::radius();
    }
-   super::apply_looks(&config, &[]);
+   let saved = config.look(file).radius;
+   config.active = Some(file.to_owned());
+   config.quick_css.clear();
+   let spec = saved
+      .is_none()
+      .then(|| load_active_spec(&themes_dir(), &config))
+      .flatten();
+   super::current(phoenix_themes::mobile::radii(spec.as_ref(), saved))
+}
+
+pub fn set_radius(file: &str, percent: u16) -> bool {
+   let mut config = config();
+   config.looks.entry(file.to_owned()).or_default().radius = Some(percent);
+   if !save(&config) {
+      phoenix_runtime::toast("Could not save the corner radius");
+      return false;
+   }
+   if showing(&config).as_deref() == Some(file) && super::ready().is_ok() {
+      super::set_radius(None, Some(percent));
+   }
+   true
 }
 
 /// What was picked for `file`'s `@param`s.
@@ -192,8 +165,8 @@ pub fn set_picked(file: &str, picked: Picked) {
       config.settings.insert(file.to_owned(), picked);
    }
    save(&config);
-   if active_file().as_deref() == Some(file) {
-      show(load_active_spec(&themes_dir(), &config).as_slice());
+   if showing(&config).as_deref() == Some(file) {
+      let _ = show(&config);
    }
 }
 
@@ -206,22 +179,18 @@ pub fn quick_css() -> String {
 pub fn clear() {
    hold(None);
    forget_saved();
-   show(load_active_spec(&themes_dir(), &config()).as_slice());
+   let _ = reload();
 }
 
 fn hold(held: Option<Held>) {
    *HELD.lock().unwrap_or_else(PoisonError::into_inner) = held;
 }
 
-/// Shows `layers` once who holds them is known, so every open page lists the
-/// theme showing.
-fn show(layers: &[ThemeSpec]) {
-   let config = config();
-   super::apply_looks(&config, layers);
-   if let Err(off) = super::show(layers) {
-      log::warn!("themes: {off}");
-   }
+fn show(config: &ThemeConfig) -> Result<(), String> {
+   let spec = load_active_spec(&themes_dir(), config);
+   super::show(spec.as_ref(), saved_radius(config)).map_err(|off| off.to_string())?;
    crate::settings::repaint();
+   Ok(())
 }
 
 fn forget_saved() {
@@ -245,12 +214,16 @@ pub fn release(owner: &Owner) {
 
 /// The file showing, whether a plugin applied it or Discord started with it.
 pub fn active_file() -> Option<String> {
+   showing(&config())
+}
+
+fn showing(config: &ThemeConfig) -> Option<String> {
    let held = HELD
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .as_ref()
       .map(|held| held.file.clone());
-   held.unwrap_or_else(|| config().active)
+   held.unwrap_or_else(|| config.active.clone())
 }
 
 /// Checks `bytes` imported as `name` and saves them into the themes folder.

@@ -107,7 +107,7 @@ struct Point {
 }
 
 #[repr(C)]
-struct Msg {
+pub struct Msg {
    hwnd:    *mut c_void,
    message: u32,
    wparam:  usize,
@@ -1271,6 +1271,10 @@ impl DesktopHost for Host {
          y:            at.y as f32 / scale,
          primary_down: down,
       })
+   }
+
+   fn pointer_in_window() -> Option<(f32, f32)> {
+      crate::webview::pointer()
    }
 
    fn window_size() -> Option<(f32, f32)> {

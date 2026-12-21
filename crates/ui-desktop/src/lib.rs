@@ -7,6 +7,7 @@
 //!
 //! Each OS implements `DesktopHost`; everything above it is shared here.
 
+#[cfg(windows)] pub mod global_keys;
 #[cfg(target_os = "linux")] mod linux;
 #[cfg(target_os = "macos")] mod macos;
 #[cfg(windows)] mod webview;
@@ -215,6 +216,11 @@ trait DesktopHost {
    /// The pointer now, for dragging an element GPUI gives no move events.
    /// `None` leaves dragging off rather than guessing a position.
    fn pointer() -> Option<Pointer> {
+      None
+   }
+
+   /// The pointer from the top left corner of Discord's window, in points.
+   fn pointer_in_window() -> Option<(f32, f32)> {
       None
    }
 
@@ -427,6 +433,13 @@ pub fn pick_path(pick: &Pick) -> Option<PathBuf> {
 #[must_use]
 pub fn pointer() -> Option<Pointer> {
    Os::pointer()
+}
+
+/// The pointer from the top left corner of Discord's window, or `None` where
+/// this OS has no reader.
+#[must_use]
+pub fn pointer_in_window() -> Option<(f32, f32)> {
+   Os::pointer_in_window()
 }
 
 /// Whether this OS can answer [`pointer`] at all: Linux only once the

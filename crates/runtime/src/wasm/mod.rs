@@ -15,6 +15,7 @@
 pub mod actions;
 pub mod appearance;
 pub mod completions;
+pub mod folds;
 mod bindings;
 pub mod commands;
 pub mod decorations;
@@ -163,7 +164,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 23] = [
+const GRANTED: [(&str, Option<Permission>); 25] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -173,6 +174,7 @@ const GRANTED: [(&str, Option<Permission>); 23] = [
    ("ui", None),
    ("tweaks", None),
    ("appearance", None),
+   ("sounds", None),
    ("commands", None),
    ("regex", None),
    ("json", None),
@@ -185,6 +187,7 @@ const GRANTED: [(&str, Option<Permission>); 23] = [
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
    ("gateway-send", Some(Permission::GatewaySend)),
+   ("global-shortcuts", Some(Permission::GlobalShortcuts)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];
@@ -269,6 +272,7 @@ pub struct Exports {
    menu:          Option<handlers::menu_handler::Guest>,
    click:         Option<handlers::click_handler::Guest>,
    lens:          Option<handlers::lens_handler::Guest>,
+   edited:        Option<handlers::edited_handler::Guest>,
    gateway:       Option<handlers::gateway_handler::Guest>,
    rewrite:       Option<handlers::rewrite_handler::Guest>,
    discord:       Option<handlers::discord_handler::Guest>,
@@ -309,6 +313,7 @@ impl Exports {
          menu:          optional!(menu_handler),
          click:         optional!(click_handler),
          lens:          optional!(lens_handler),
+         edited:        optional!(edited_handler),
          gateway:       optional!(gateway_handler),
          rewrite:       optional!(rewrite_handler),
          discord:       optional!(discord_handler),

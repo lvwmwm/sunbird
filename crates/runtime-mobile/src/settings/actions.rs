@@ -37,9 +37,12 @@ fn plugin(index: usize) -> Option<PluginInfo> {
 
 /// Makes the runtime calls `job` asks for. They take the engine lock, so they
 /// run before the settings lock is taken.
-pub fn act(job: &Job, haptics: &mut super::haptics::Haptics) {
+pub fn act(job: &mut Job, haptics: &mut super::haptics::Haptics) {
    match *job {
       Job::Haptic(ref kind) => haptics.remember(kind),
+      Job::Radius(ref file, _, ref mut percent) => {
+         *percent = percent.filter(|&value| crate::themes::looks::set_radius(file, value));
+      },
       Job::Log => LOG_QUEUED.store(false, Ordering::Relaxed),
       Job::NavigateTo(_) | Job::Draft(..) | Job::Refresh | Job::ThemeChanged => {},
       Job::PickedTheme(ref picked) => {
@@ -255,7 +258,6 @@ fn press(pressed: Press) {
          phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
       },
       Press::ToggleChannel => toggle_channel(),
-      Press::SetRadius(index, percent) => crate::themes::looks::set_radius(index, percent),
       Press::ToggleHideInstalled => {
          let mut settings = settings();
          settings.hide_installed = !settings.hide_installed;

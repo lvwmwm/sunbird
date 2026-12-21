@@ -47,6 +47,7 @@ use crate::{
       Rows,
       Screen,
       Settings,
+      Slot,
       WORKER,
       rows::{
          button_row,
@@ -173,34 +174,27 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
             Some(Job::NavigateTo(
                index.unwrap_or_else(|| state.page_index().saturating_sub(1)),
             ))
-         } else if let Some(field) = state.field(*node) {
-            if *event == Prop::CHANGE_TEXT.key() {
-               text_of(payload).map(|text| Job::Draft(field, text))
-            } else {
-               (*event == Prop::SUBMIT.key()).then_some(Job::Press(Press::Submit(field)))
+         } else if let Some(slot) = state.slot(*node) {
+            match slot {
+               Slot::Input(field) if *event == Prop::CHANGE_TEXT.key() => {
+                  text_of(payload).map(|text| Job::Draft(field, text))
+               },
+               Slot::Input(field) if *event == Prop::SUBMIT.key() => {
+                  Some(Job::Press(Press::Submit(field)))
+               },
+               Slot::Radius(file, _) if *event == prop!("change").key() => {
+                  slider_percent(payload).map(|value| Job::Radius(file, *node, Some(value)))
+               },
+               Slot::Log => continue,
+               _ => None,
             }
          } else if let Some(&press) = state.handlers.get(node) {
             if press == Press::Measure {
-               let width = payload.field(prop!("width").key()).and_then(|width| {
-                  match width {
-                     Value::F64(width) => Some(*width),
-                     Value::I32(width) => Some(f64::from(*width)),
-                     _ => None,
-                  }
-               });
+               let width = payload
+                  .field(prop!("width").key())
+                  .and_then(crate::patches::number);
                (*event == prop!("layout").key() && width.is_some_and(super::cards::measured))
                   .then_some(Job::Refresh)
-            } else if let Press::SetRadius(index, _) = press {
-               (*event == prop!("change").key())
-                  .then(|| {
-                     slider_value(payload).map(|value| {
-                        Job::Press(Press::SetRadius(
-                           index,
-                           value.saturating_mul(super::RADIUS_STEP).min(200),
-                        ))
-                     })
-                  })
-                  .flatten()
             } else {
                (*event == Prop::PRESS.key()).then_some(Job::Press(press))
             }
@@ -228,23 +222,18 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
    }
 }
 
-/// A slider's new value: the number itself or an object holding it.
-fn slider_value(payload: &Value) -> Option<u16> {
-   let value = match payload {
-      Value::Obj(_) => payload.field(prop!("value").key())?,
-      other => other,
-   };
-   let number = match value {
-      Value::I32(value) => f64::from(*value),
-      Value::F64(value) => *value,
-      _ => return None,
-   };
-   #[expect(
-      clippy::cast_possible_truncation,
-      clippy::cast_sign_loss,
-      reason = "a slider value is a small non-negative number"
-   )]
-   Some(number.round().clamp(0.0, f64::from(u16::MAX)) as u16)
+/// Phoenix reports a step index, directly or in a `value` field.
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "clamped to slider range"
+)]
+fn slider_percent(payload: &Value) -> Option<u16> {
+   let step = crate::patches::number(payload.field(Prop::VALUE.key()).unwrap_or(payload))?;
+   let max = f64::from(super::MAX_RADIUS / super::RADIUS_STEP);
+   step
+      .is_finite()
+      .then(|| step.round().clamp(0.0, max) as u16 * super::RADIUS_STEP)
 }
 
 /// A `changeText` payload is the text itself or an object holding it.

@@ -6,6 +6,7 @@ use std::{
    thread,
    time::{
       Duration,
+      Instant,
       SystemTime,
       UNIX_EPOCH,
    },
@@ -31,11 +32,12 @@ use phoenix_runtime::{
    PageSpec,
    PluginState,
    Rendered,
+   ShortcutSpec,
+   SoundSource,
    Tweak,
    arguments::Input,
    discord::{
       self,
-      RequestAction,
    },
    wasm::commands,
 };
@@ -51,6 +53,7 @@ use crate::{
       Discord,
       username,
    },
+   go_live::Stream,
    recorder::{
       ACCOUNT,
       Host,
@@ -458,6 +461,19 @@ struct VoiceState {
    streams: bool,
 }
 
+pub fn share_event(server: u64, channel: u64, streams: bool) -> String {
+   let state = VoiceState {
+      user: ACCOUNT.to_string(),
+      channel: Some(channel.to_string()),
+      session: SESSION,
+      muted: true,
+      server: Some(server.to_string()),
+      streams,
+   };
+   let data = serde_json::to_string(&state).expect("voice state");
+   format!(r#"{{"t":"VOICE_STATE_UPDATE","d":{data}}}"#)
+}
+
 #[derive(Serialize)]
 struct JoinedGuild {
    id:        String,
@@ -689,9 +705,11 @@ pub struct Panel {
    pub subtitle: String,
 }
 
-/// A gateway event Discord sends about a message.
+/// A gateway event delivered by the harness.
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
+   Ready,
+   ReadySupplemental,
    MessageCreate,
    MessageUpdate,
    MessageDelete,
@@ -700,6 +718,8 @@ pub enum Event {
 impl Event {
    const fn name(self) -> &'static str {
       match self {
+         Self::Ready => "READY",
+         Self::ReadySupplemental => "READY_SUPPLEMENTAL",
          Self::MessageCreate => "MESSAGE_CREATE",
          Self::MessageUpdate => "MESSAGE_UPDATE",
          Self::MessageDelete => "MESSAGE_DELETE",
@@ -1233,6 +1253,34 @@ impl Message {
    }
 }
 
+/// Keys pressed together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keys(ShortcutSpec);
+
+impl Keys {
+   #[must_use]
+   pub fn new(key: &str) -> Self {
+      Self(ShortcutSpec {
+         key:   key.into(),
+         ctrl:  false,
+         shift: false,
+         alt:   false,
+      })
+   }
+
+   #[must_use]
+   pub const fn ctrl(mut self) -> Self {
+      self.0.ctrl = true;
+      self
+   }
+
+   #[must_use]
+   pub const fn shift(mut self) -> Self {
+      self.0.shift = true;
+      self
+   }
+}
+
 fn frame(event: Event, json: &str) -> String {
    format!(r#"{{"t":{:?},"d":{json}}}"#, event.name())
 }
@@ -1506,11 +1554,7 @@ impl App {
    fn observed(&self, url: &str, body: Vec<u8>) -> Option<Vec<u8>> {
       let action = discord::observe_request("POST", url, &[], &body).now_or_pass();
       self.session.wait().expect("the plugin settles");
-      match action {
-         RequestAction::Pass => Some(body),
-         RequestAction::Replace(body) | RequestAction::Rewrite { body, .. } => Some(body),
-         RequestAction::Drop | RequestAction::Respond { .. } => None,
-      }
+      action.outgoing(body)
    }
 
    /// Has Discord answer the client's own `read` with `answer`, and returns
@@ -1609,6 +1653,24 @@ impl App {
          thread::sleep(ANSWER);
       }
       self.session.wait().expect("the plugin settles");
+      self.tell_voice();
+   }
+
+   /// Delivers the voice state updates the gateway has for the account, and
+   /// what they set off.
+   fn tell_voice(&self) {
+      loop {
+         let updates = RECORDER.discord(|discord| discord.go_live().take_updates());
+         if updates.is_empty() {
+            return;
+         }
+         for update in updates {
+            assert!(
+               self.session.receive(&update).expect("the plugin settles"),
+               "the Discord build has no VOICE_STATE_UPDATE"
+            );
+         }
+      }
    }
 
    /// Has every site whose URL starts with `url` answer the plugin's HTTP
@@ -1675,6 +1737,17 @@ impl App {
       tweaks
    }
 
+   /// The active replacement for a bundled desktop sound.
+   #[must_use]
+   pub fn sound(&self, name: &str) -> Option<SoundSource> {
+      RECORDER.sound(name)
+   }
+
+   /// Scripts the next sound picker result. Unscripted picks cancel.
+   pub fn pick_sound(&self, result: Result<bool, phoenix_runtime::UiRefusal>) {
+      RECORDER.pick_sound(result);
+   }
+
    /// The parts of Discord the plugin keeps hidden, by the client's name
    /// for each, oldest first.
    #[must_use]
@@ -1720,6 +1793,22 @@ impl App {
       self.session.wait().expect("the plugin settles");
    }
 
+   /// Waits up to ten seconds for a delayed plugin action, delivering voice updates.
+   pub fn wait_until(&self, what: &str, done: impl Fn(&Self) -> bool) {
+      let started = Instant::now();
+      while !done(self) {
+         assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{what} didn't happen within ten seconds as {}, the plugin called:\n{}",
+            self.host,
+            self.session.trace().join("\n")
+         );
+         thread::sleep(POLL);
+         self.tell_voice();
+      }
+      self.settle();
+   }
+
    /// What a double tap on `message` starts, `None` when the plugin leaves
    /// it to Discord.
    #[must_use]
@@ -1758,6 +1847,120 @@ impl App {
       RECORDER.pick(option);
    }
 
+   /// Has the user press `keys` at the next shortcut recording the plugin
+   /// starts. A recording with no keys waiting runs out.
+   pub fn press_when_recording(&self, keys: &Keys) {
+      RECORDER.press_next(keys.0.clone());
+   }
+
+   /// The global shortcuts the plugin holds, oldest first.
+   #[must_use]
+   pub fn global_shortcuts(&self) -> Vec<Keys> {
+      RECORDER
+         .global_shortcuts()
+         .into_iter()
+         .map(|(_, spec)| Keys(spec))
+         .collect()
+   }
+
+   /// Dispatches all global bindings for the chord and waits for their handlers.
+   pub fn press(&self, keys: &Keys) {
+      let held = RECORDER
+         .global_shortcuts()
+         .into_iter()
+         .filter(|(_, held)| *held == keys.0)
+         .map(|(id, _)| id)
+         .collect::<Vec<u64>>();
+      assert!(
+         !held.is_empty(),
+         "no global shortcut on {keys:?} as {}, the plugin called:\n{}",
+         self.host,
+         self.session.trace().join("\n")
+      );
+      for id in held {
+         phoenix_runtime::wasm_button_pressed(id);
+      }
+      self.settle();
+   }
+
+   /// Puts the account in a new voice channel of `server`.
+   pub fn join_voice(&self, server: Server) {
+      RECORDER.discord(|discord| discord.join_call(server.id()));
+      self.tell_voice();
+   }
+
+   /// A new display Go Live can share, listed after the ones before, and its
+   /// id.
+   #[must_use]
+   pub fn screen(&self, name: &str) -> String {
+      RECORDER.discord(|discord| discord.go_live().add_screen(name))
+   }
+
+   /// Removes a display, keeping the remaining source IDs stable.
+   pub fn unplug_screen(&self, id: &str) {
+      RECORDER.discord(|discord| {
+         discord
+            .go_live()
+            .sources
+            .screens
+            .retain(|screen| screen.id != id);
+      });
+   }
+
+   /// A new camera Go Live can share, and the id a share of it names.
+   #[must_use]
+   pub fn camera(&self, name: &str) -> String {
+      RECORDER.discord(|discord| discord.go_live().add_camera(name))
+   }
+
+   /// Unplugs `camera`, by the id [`Self::camera`] gave.
+   pub fn unplug_camera(&self, camera: &str) {
+      RECORDER.discord(|discord| {
+         discord
+            .go_live()
+            .sources
+            .cameras
+            .retain(|source| source.id != camera);
+      });
+   }
+
+   /// Brings a window titled `title` in front of Discord, as a game started
+   /// over it is, and gives the id a share of it names.
+   #[must_use]
+   pub fn front_window(&self, title: &str) -> String {
+      RECORDER.discord(|discord| discord.go_live().front_window(title))
+   }
+
+   /// The account's own share in its call, if it shares something.
+   #[must_use]
+   pub fn stream(&self) -> Option<Stream> {
+      RECORDER.discord(|discord| discord.go_live().stream.clone())
+   }
+
+   /// Shares display `at`, in the order they were added, from Discord's own
+   /// picker, or switches the running share to it as Change Stream does.
+   pub fn share_from_picker(&self, at: usize) {
+      RECORDER.discord(|discord| discord.go_live().share_from_picker(at));
+      self.tell_voice();
+   }
+
+   /// Simulates a missing share-start hook.
+   pub fn miss_share_start(&self) {
+      RECORDER.discord(|discord| discord.go_live().missed = true);
+   }
+
+   /// Whether the account hides its streams' previews, as its settings have
+   /// it.
+   #[must_use]
+   pub fn previews_off(&self) -> bool {
+      RECORDER.discord(|discord| discord.go_live().previews_off)
+   }
+
+   /// Leaves the plugin's own settings page, which a setting's press opens.
+   pub fn leave_settings(&self) {
+      RECORDER.show_settings(false);
+   }
+
    /// The links the plugin opened in the browser.
    #[must_use]
    pub fn opened(&self) -> Vec<String> {
@@ -1774,6 +1977,23 @@ impl App {
    #[must_use]
    pub fn composed(&self) -> Vec<String> {
       RECORDER.composed()
+   }
+
+   /// What `text` would be posted as in the open channel, as a plugin asking
+   /// `messages.sent-as` hears it: past the send hooks and the request
+   /// hooks, with nothing sent. `None` when a plugin keeps it from going out.
+   #[must_use]
+   pub fn rehearse(&self, text: &str) -> Option<String> {
+      let channel = RECORDER.discord(|discord| discord.open()).unwrap_or(1);
+      let posted = phoenix_runtime::wasm_sent_as(&channel.to_string(), text.to_owned());
+      self.session.wait().expect("the plugin settles");
+      posted
+   }
+
+   /// Types `text` into the message box, in place of what it held, and sends
+   /// nothing. A plugin reads it while a channel is open.
+   pub fn type_message(&self, text: &str) {
+      RECORDER.type_message(text);
    }
 
    /// The plugin's setting `key`, as its settings page changes it.
@@ -2036,6 +2256,24 @@ impl App {
       let first = self.session.taken()?;
       self.session.taken()?;
       Some(serde_json::from_str(&first).expect("the plugin leaves a message"))
+   }
+
+   /// The message the plugin added on this device only, `None` when it added
+   /// none. Discord takes it like a change [`Self::edited`] reads.
+   #[must_use]
+   pub fn added(&self) -> Option<Received> {
+      while self.session.taken().is_some() {}
+      self.change(Change::Typing {
+         user:    ACCOUNT + 1,
+         channel: 1,
+      });
+      let mut last = self.session.taken()?;
+      let mut message = None;
+      while let Some(next) = self.session.taken() {
+         message = Some(last);
+         last = next;
+      }
+      serde_json::from_str(&message?).ok()
    }
 
    /// What the plugin draws at `spot` for the thing with `id`, by priority,
@@ -2426,8 +2664,27 @@ impl Setting<'_> {
    ///
    /// When the plugin is still running ten seconds later.
    pub fn press(&self) {
+      RECORDER.show_settings(true);
       phoenix_runtime::press(self.app.session.name(), self.key);
       self.app.settle();
+   }
+
+   fn shown(&self) -> phoenix_runtime::Setting {
+      phoenix_runtime::plugins()
+         .into_iter()
+         .find(|p| p.name == self.app.session.name())
+         .and_then(|p| p.settings.into_iter().find(|s| s.key == self.key))
+         .unwrap_or_else(|| panic!("no setting {}", self.key))
+   }
+
+   #[must_use]
+   pub fn title(&self) -> String {
+      self.shown().title
+   }
+
+   #[must_use]
+   pub fn description(&self) -> String {
+      self.shown().description.unwrap_or_default()
    }
 }
 

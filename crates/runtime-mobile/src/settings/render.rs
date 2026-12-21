@@ -191,16 +191,13 @@ impl Settings {
          .screen
          .iter()
          .flat_map(|screen| &screen.stack)
-         .flat_map(|page| page.slots.iter().copied())
+         .flat_map(|page| page.slots.iter().cloned())
    }
 
-   pub fn field(&self, node: i32) -> Option<Field> {
-      self.slots().find_map(|(id, slot)| {
-         match slot {
-            Slot::Input(field) if id == node => Some(field),
-            _ => None,
-         }
-      })
+   pub fn slot(&self, node: i32) -> Option<Slot> {
+      self
+         .slots()
+         .find_map(|(id, slot)| (id == node).then_some(slot))
    }
 
    /// Fills every open console's log box with the current lines.
@@ -367,7 +364,7 @@ impl Settings {
             | Press::ToggleTheme(_)
             | Press::ToggleHideInstalled),
          ) => self.rerender_all(Some(press)),
-         Job::Press(Press::SetRadius(index, _)) => self.radius_ops(index),
+         Job::Radius(file, slider, percent) => self.radius_ops(&file, slider, percent),
          Job::Press(Press::Back) => self.close_top(),
          Job::Press(Press::Uninstall(_) | Press::DeleteTheme(_)) => {
             let mut ops = self.close_top();
@@ -389,26 +386,40 @@ impl Settings {
       }
    }
 
-   /// Sets the radius row's text and the slider's label to the value that
-   /// took, without rebuilding the page mid-drag.
-   fn radius_ops(&self, index: usize) -> Vec<Op> {
-      let Some(theme) = crate::themes::looks::list().into_iter().nth(index) else {
-         return Vec::new();
+   fn radius_ops(&mut self, file: &str, slider: i32, percent: Option<u16>) -> Vec<Op> {
+      let mut ops = Vec::new();
+      let Some(screen) = &mut self.screen else {
+         return ops;
       };
-      let value = text(&themes::radius_text(crate::themes::looks::radius(
-         &theme.file,
-      )));
-      self
-         .slots()
-         .filter(|(_, slot)| *slot == Slot::Radius(index))
-         .map(|(id, _)| Op::Update {
-            id,
-            props: vec![
-               (Prop::TEXT, value.clone()),
-               (Prop::ACCESSIBILITY_LABEL, value.clone()),
-            ],
-         })
-         .collect()
+      for (id, slot) in screen.stack.iter_mut().flat_map(|page| &mut page.slots) {
+         let Slot::Radius(name, last) = slot else {
+            continue;
+         };
+         if name.as_ref() != file {
+            continue;
+         }
+         let prop = if let Some(value) = percent {
+            *last = value;
+            let key = if *id == slider {
+               Prop::ACCESSIBILITY_LABEL
+            } else {
+               Prop::TEXT
+            };
+            (key, text(&themes::radius_text(value)))
+         } else if *id == slider {
+            (
+               Prop::VALUE,
+               Value::I32(i32::from(*last / super::RADIUS_STEP)),
+            )
+         } else {
+            continue;
+         };
+         ops.push(Op::Update {
+            id:    *id,
+            props: vec![prop],
+         });
+      }
+      ops
    }
 
    fn render(&self, kind: PageKind) -> (String, Vec<Tree>) {

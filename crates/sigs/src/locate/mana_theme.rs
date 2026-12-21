@@ -317,7 +317,10 @@ fn stores_of(isa: Isa, func: &Func<'_>) -> Vec<Stored> {
          _ => {},
       }
       for (reg, slot) in clamps.iter_mut().enumerate() {
-         if step.writes & 1 << reg != 0 {
+         // 2.0.101652 zeroes the count on its own branch when there are no
+         // stops, and zero is within any cap.
+         let zeroed = matches!(step.op, Op::Imm { reg: set, value: 0 } if usize::from(set) == reg);
+         if step.writes & 1 << reg != 0 && !zeroed {
             *slot = None;
          }
       }

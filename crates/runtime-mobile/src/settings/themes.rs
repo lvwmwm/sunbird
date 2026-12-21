@@ -14,11 +14,11 @@ use serde_json::Value as JsonValue;
 use crate::{
    settings::{
       Field,
-      Slot,
       ICON_THEMES,
       Import,
       Press,
       Search,
+      Slot,
       console::log_line,
       pages::{
          empty_results,
@@ -33,7 +33,6 @@ use crate::{
          select_row,
          slider_row,
          switch_row,
-         switch_row_extra,
          text_field,
          value_row,
       },
@@ -70,18 +69,16 @@ pub fn sections(status: Option<&(String, i64)>) -> Vec<Tree> {
          .description
          .clone()
          .or_else(|| theme.author.as_ref().map(|author| format!("By {author}")));
-      let row = switch_row_extra(
+      let row = switch_row(
          Some(ICON_THEMES),
          &theme.name,
          subtitle.as_deref(),
          active.as_deref() == Some(theme.file.as_str()),
          Press::ToggleTheme(index),
-         Press::ToggleTheme(index),
-         super::pages::icon_button(
-            super::ICON_SETTINGS,
-            &format!("{} settings", theme.name),
+         Some(super::pages::settings_button(
+            &theme.name,
             Press::OpenTheme(index),
-         ),
+         )),
       );
       let mut item = section("", vec![row]);
       item.filter = Some(Filter::Card(
@@ -126,7 +123,7 @@ pub fn theme_page(index: usize) -> (String, Vec<Tree>) {
       None,
       active,
       Press::ToggleTheme(index),
-      Press::ToggleTheme(index),
+      None,
    )];
    if let Health::Ready {
       slots, dark, light, ..
@@ -145,9 +142,8 @@ pub fn theme_page(index: usize) -> (String, Vec<Tree>) {
    let look_rows = vec![slider_row(
       &radius_text(radius),
       radius / super::RADIUS_STEP,
-      200 / super::RADIUS_STEP,
-      Slot::Radius(index),
-      Press::SetRadius(index, 0),
+      super::MAX_RADIUS / super::RADIUS_STEP,
+      Slot::Radius(theme.file.as_str().into(), radius),
    )];
    sections.push(section("Theme settings", look_rows));
    sections.extend(param_sections(
@@ -251,7 +247,7 @@ fn param_sections(theme: usize, params: &[Param], picked: &Picked) -> Vec<Tree> 
                None,
                value == JsonValue::Bool(true),
                Press::ThemeParam(theme, at, 0),
-               Press::ThemeParam(theme, at, 0),
+               None,
             ));
          },
          ParamKind::Select { options } => {

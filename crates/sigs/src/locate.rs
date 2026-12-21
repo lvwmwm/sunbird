@@ -40,6 +40,8 @@ pub mod serde_layout;
 #[cfg(desktop_locators)]
 pub mod debug_layout;
 #[cfg(desktop_locators)]
+pub mod folds;
+#[cfg(desktop_locators)]
 pub mod folder_icon;
 #[cfg(desktop_locators)]
 pub mod elements;
@@ -78,9 +80,10 @@ pub mod message;
 #[cfg(desktop_locators)]
 pub mod message_fade;
 #[cfg(desktop_locators)]
+pub mod message_toolbar;
+#[cfg(desktop_locators)]
 pub mod modal;
 pub mod menu;
-#[cfg(desktop_locators)]
 pub mod pending;
 #[cfg(x86_desktop)]
 pub mod picture_draw;
@@ -116,6 +119,8 @@ pub mod sticker;
 pub mod svg;
 #[cfg(desktop_locators)]
 pub mod stream;
+#[cfg(desktop_locators)]
+pub mod stream_source;
 #[cfg(desktop_locators)]
 pub mod user_link;
 #[cfg(desktop_locators)]
@@ -736,23 +741,26 @@ pub const LOCATORS: &[Locator] = &[
       name:     "native text fields",
       families: DESKTOP,
       run:      |ix| {
-         fields::text_fields(ix).map(|found| {
-            format!(
-               "single={:#x}, multi={:#x}, ti={:#x}, ta={:#x}, get={:#x}, set={:#x}{} {:x?}",
-               found.cx_new_single,
-               found.cx_new_multiline,
-               found.text_input_new,
-               found.text_area_new,
-               found.text_get,
-               found.set_value,
-               match found.set_value_arg {
-                  fields::ValueArg::Borrowed => "",
-                  fields::ValueArg::Windowless => " (no window)",
-                  fields::ValueArg::Promoted => " (data, len)",
-               },
-               found.layout,
-            )
-         })
+         let found = fields::text_fields(ix)?;
+         found
+            .layout
+            .editor_id
+            .ok_or("composer editor id not found")?;
+         Ok(format!(
+            "single={:#x}, multi={:#x}, ti={:#x}, ta={:#x}, get={:#x}, set={:#x}{} {:x?}",
+            found.cx_new_single,
+            found.cx_new_multiline,
+            found.text_input_new,
+            found.text_area_new,
+            found.text_get,
+            found.set_value,
+            match found.set_value_arg {
+               fields::ValueArg::Borrowed => "",
+               fields::ValueArg::Windowless => " (no window)",
+               fields::ValueArg::Promoted => " (data, len)",
+            },
+            found.layout,
+         ))
       },
    },
    #[cfg(desktop_locators)]
@@ -862,6 +870,32 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "go live controls",
+      families: DESKTOP,
+      run:      |ix| {
+         // Go Live is only wired up and tested on Windows so far.
+         if ix.isa != (crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("Windows x86-64 only".to_owned());
+         }
+         stream_source::controls(ix).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "stream source",
+      families: DESKTOP,
+      run:      |ix| {
+         // Only the Windows shim exists so far.
+         if ix.isa != (crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("Windows x86-64 only".to_owned());
+         }
+         stream_source::op(ix)
+            .and_then(|op| hookable(ix, op))
+            .map(|op| format!("op {op}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "voice controls",
       families: DESKTOP,
       run:      |ix| {
@@ -964,7 +998,13 @@ pub const LOCATORS: &[Locator] = &[
    Locator {
       name:     "message context menu",
       families: DESKTOP,
-      run:      |ix| menu::message_context_menu(ix).map(|menu| format!("{menu:x?}")),
+      run:      |ix| {
+         let menu = menu::message_context_menu(ix)?;
+         menu
+            .with_color
+            .ok_or("message menu danger color setter not found")?;
+         Ok(format!("{menu:x?}"))
+      },
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -976,6 +1016,20 @@ pub const LOCATORS: &[Locator] = &[
          } else {
             Ok("unsupported desktop target".to_owned())
          }
+      },
+   },
+   #[cfg(x86_desktop)]
+   Locator {
+      name:     "server dropdown",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            let item = menu::message_context_menu(ix)?.layout.size;
+            let Some(items) = menu::target_menus(ix, item)?.guild?.items else {
+               return Ok("legacy server menu has no separate dropdown items".to_owned());
+            };
+            menu::server_dropdown(ix, items.new).map(|found| format!("{found:x?}"))
+         })
       },
    },
    #[cfg(desktop_locators)]
@@ -998,6 +1052,10 @@ pub const LOCATORS: &[Locator] = &[
          ] {
             menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
          }
+         menus
+            .folder
+            .as_ref()
+            .map_err(|err| format!("folder menu: {err}"))?;
          Ok(format!("{menus:x?}"))
       },
    },
@@ -1005,6 +1063,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "menu submenu",
       families: DESKTOP,
       run:      |ix| menu::submenu(ix).map(|layout| format!("{layout:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "delete command",
+      families: DESKTOP,
+      run:      |ix| chat::delete_command(ix).map(|found| format!("{found:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1101,6 +1165,18 @@ pub const LOCATORS: &[Locator] = &[
          }
          mobile::viewer_star(ix)
             .map(|patches| patches.map(|patch| format!("{:#x}", patch.site)).join(", "))
+      },
+   },
+   Locator {
+      name:     "own message delete",
+      families: MOBILE,
+      run:      |ix| {
+         match (ix.isa, ix.image.format) {
+            (crate::index::Isa::Aarch64, phoenix_hook::image::Format::Elf) => {
+               pending::pending_delete(ix, Family::Mobile).map(|found| found.to_string())
+            },
+            _ => Ok("arm64 Android only".to_owned()),
+         }
       },
    },
    Locator {
@@ -1630,7 +1706,7 @@ pub const LOCATORS: &[Locator] = &[
                hookable(ix, found.image)?,
                hookable(ix, found.svg)?,
                hookable(ix, found.quad)?,
-               (found.subject, found.shape)
+               (found.subject, found.shape, found.clips)
             ))
          })
       },
@@ -1725,15 +1801,7 @@ pub const LOCATORS: &[Locator] = &[
    Locator {
       name:     "pending delete",
       families: DESKTOP,
-      run:      |ix| {
-         pending::pending_delete(ix)
-            .map(|found| {
-               let copy = found
-                  .replay_remove
-                  .map_or_else(String::new, |copy| format!(" (replay copy {copy:#x})"));
-               format!("record {:#x}, remove {:#x}{copy}", found.record, found.remove)
-            })
-      },
+      run:      |ix| pending::pending_delete(ix, Family::Desktop).map(|found| found.to_string()),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1814,6 +1882,25 @@ pub const LOCATORS: &[Locator] = &[
          sounds::play(ix)
             .and_then(|play| hookable(ix, play))
             .map(|play| format!("play {play}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "bundled sounds",
+      families: DESKTOP,
+      run:      |ix| {
+         let Some(bundled) = sounds::bundled(ix)? else {
+            return Ok("names listed alone, no table to hook".to_owned());
+         };
+         let names = sounds::names(ix.image, &bundled).unwrap_or_default();
+         Ok(format!(
+            "lookup {}, {} at {:#x} ({} .. {})",
+            hookable(ix, bundled.lookup)?,
+            bundled.count,
+            bundled.table,
+            names.first().unwrap_or(&""),
+            names.last().unwrap_or(&"")
+         ))
       },
    },
    #[cfg(desktop_locators)]
@@ -1992,6 +2079,36 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "message folds",
+      families: DESKTOP,
+      run:      |ix| on_profiles_target(ix, || folds::folds(ix).map(|found| format!("{found:x?}"))),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "message toolbar",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            let header = header::message_header(ix)?;
+            message_toolbar::message_toolbar(ix, header.child_node)
+               .map(|found| format!("{found:x?}"))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "media viewer opener",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            let found = media_viewer::opener(ix, &media_viewer::avatar_viewer(ix)?)?;
+            Ok(format!("{found:x?}"))
+         })
+      },
+   },
+
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "media viewer zoom",
       families: DESKTOP,
       run:      |ix| on_profiles_target(ix, || hookable(ix, media_viewer::set_zoom(ix)?)),
@@ -2126,7 +2243,20 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          let transition = rail::folder_transition(ix)?;
          let area = rail::folder_area(ix)?;
-         Ok(format!("transition {transition:#x}, area {area:#x}"))
+         Ok(format!("transition {transition:#x}, area {area:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "server list tooltips",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = rail::tooltips(ix)?;
+         Ok(found
+            .iter()
+            .map(|found| format!("{:#x} placed by {}", found.entry, found.placement))
+            .collect::<Vec<_>>()
+            .join(", "))
       },
    },
    #[cfg(desktop_locators)]
@@ -2219,8 +2349,12 @@ pub const LOCATORS: &[Locator] = &[
          let inlined = found
             .publish_site
             .map_or_else(String::new, |site| format!(" (render call {site:#x})"));
+         let handle = found
+            .handle
+            .map_or_else(|| Ok("inlined".to_owned()), |at| hookable(ix, at))?;
          Ok(format!(
-            "width {}, column {} (call {:#x}), publish {}{inlined}, {gate}, rail {:#x}",
+            "width {}, column {} (call {:#x}), publish {}{inlined}, {gate}, rail {:#x}, handle \
+             {handle}",
             hookable(ix, found.width)?,
             hookable(ix, found.column)?,
             found.column_site,
@@ -2786,7 +2920,9 @@ fn flag_branch(ix: &Index<'_>, steps: &[Step]) -> Option<(isize, Step, bool)> {
    };
    test(steps).or_else(|| {
       match steps {
-         [first, later @ ..] if first.writes & (1 << ret) == 0 => test(later),
+         // A nullable lookup can also test a byte, but only after branching on
+         // the returned pointer. Skip only a register assignment, never that test.
+         [first, later @ ..] if first.writes != 0 && first.writes & (1 << ret) == 0 => test(later),
          _ => None,
       }
    })
@@ -3700,8 +3836,19 @@ pub fn entry_moved(image: &Image<'_>, func: usize) -> Found<usize> {
 /// Detours forward this many, as builds add arguments silently.
 #[must_use]
 pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   stack_arity_where(ix, func, |_| true)
+}
+
+fn stack_arity_where(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   mut include: impl FnMut(&crate::index::Step) -> bool,
+) -> Option<usize> {
    let mut highest = None::<usize>;
    crate::index::flow::walk(ix.isa, &framed_steps(func), |_, step, vals| {
+      if !include(step) {
+         return;
+      }
       let (base, first, last) = match step.op {
          Op::Load { base, offset, .. } | Op::VecLoad { base, offset, .. } => (base, offset, offset),
          Op::LoadPair { base, offset, size, .. } | Op::VecLoadPair { base, offset, size, .. } => {
@@ -3907,6 +4054,7 @@ mod tests {
    use super::{
       Frame,
       build_date,
+      flag_branch,
       passes_on,
    };
    use crate::index::test_image::{
@@ -3933,6 +4081,19 @@ mod tests {
       );
       assert!(date("0.1.0.2498").is_err());
       assert!(date("2.0.101321-20261209").is_err());
+   }
+
+   #[test]
+   fn a_nullable_lookup_is_not_a_direct_flag_read() {
+      // cbz x0, end / ldrb w8, [x0] / tbnz w8, #0, end / end: ret
+      arm64(
+         &[0xB400_0060, 0x3940_0008, 0x3700_0028, 0xD65F_03C0],
+         |ix| {
+            let steps = ix.func(BASE).unwrap().steps();
+            assert!(flag_branch(ix, &steps).is_none());
+            assert!(flag_branch(ix, &steps[1..]).is_some());
+         },
+      );
    }
 
    #[test]

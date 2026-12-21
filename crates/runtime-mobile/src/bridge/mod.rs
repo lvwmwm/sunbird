@@ -31,6 +31,12 @@ use std::{
 
 #[cfg(target_os = "ios")] use ios as backend;
 #[cfg(target_os = "android")] use jni as backend;
+use phoenix_ui_mobile::{
+   Op,
+   decode,
+   encode,
+   scale_radii,
+};
 
 use crate::discord;
 
@@ -181,7 +187,20 @@ fn ops(batch: &[u8]) -> (Action, MutexGuard<'static, ()>) {
    } else {
       Action::Pass
    };
-   (crate::themes::apply_batch(action, batch), guard)
+   let percent = crate::themes::radius();
+   if percent != 100 {
+      let bytes = match &action {
+         Action::Drop => return (action, guard),
+         Action::Pass => batch,
+         Action::Replace(bytes) => bytes,
+      };
+      if let Ok(mut ops) = decode(bytes)
+         && scale_radii(&mut ops, percent)
+      {
+         return (Action::Replace(encode(&ops)), guard);
+      }
+   }
+   (action, guard)
 }
 
 /// A host-to-guest dispatch frame, through Discord's replies, host events and
@@ -224,14 +243,10 @@ pub fn ready() -> bool {
 /// Returns false until the guest has called the host once. Never call it on
 /// the main thread, the guest may hold the UI lock while it waits on that
 /// thread.
-pub fn apply_ops(batch: &[u8]) -> bool {
-   let scaled = crate::themes::apply_batch(Action::Pass, batch);
-   let batch = match &scaled {
-      Action::Replace(bytes) => bytes.as_slice(),
-      _ => batch,
-   };
+pub fn apply_ops(mut ops: Vec<Op>) -> bool {
+   scale_radii(&mut ops, crate::themes::radius());
    let mut frame = vec![0; 4];
-   frame.extend_from_slice(batch);
+   frame.extend(encode(&ops));
    let _guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
    invoke(&frame)
 }

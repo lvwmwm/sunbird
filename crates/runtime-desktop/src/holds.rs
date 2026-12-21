@@ -10,7 +10,10 @@ use std::sync::{
    },
 };
 
-use phoenix_runtime::FolderAct;
+use phoenix_runtime::{
+   FolderAct,
+   RowLook,
+};
 
 #[cfg(all(target_os = "linux", x86_desktop))] use crate::wheel;
 use crate::{
@@ -21,12 +24,14 @@ use crate::{
       Timer,
    },
    composer,
+   custom_sounds::Clip,
    counts::{
       self,
       Count,
    },
    folder_icons,
    forward,
+   idle_timeout,
    reactions,
    roles,
    sidebar,
@@ -40,7 +45,7 @@ use crate::{
    user_link,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Hold {
    HiddenCount(Count),
    CallIdleOff(Timer),
@@ -49,12 +54,17 @@ pub enum Hold {
    StreamQuality,
    CollapsedChannels,
    FolderColumn,
+   /// The server list across the window.
+   HorizontalServers(RowLook),
    ExpandRoles,
    StayAfterForward,
+   NoDeleteConfirm,
    OpenUnloadedUsers,
    SuperReactions,
    QuickReactions(u8),
    SoundVolume(u8),
+   Sound(u16, Clip),
+   IdleTimeout(u16),
    HiddenGift,
    HiddenCalls,
    HiddenRow(composer::Row),
@@ -78,7 +88,7 @@ struct Held {
 
 impl Hold {
    /// What the hold patches, for a plugin whose hold this build lacks.
-   const fn what(self) -> &'static str {
+   const fn what(&self) -> &'static str {
       match self {
          Self::HiddenCount(_) => "request counts",
          Self::CallIdleOff(_) => "call idle timers",
@@ -87,12 +97,16 @@ impl Hold {
          Self::StreamQuality => "stream quality",
          Self::CollapsedChannels => "channel sidebar",
          Self::FolderColumn => "server folder column",
+         Self::HorizontalServers(_) => "horizontal server list",
          Self::ExpandRoles => "profile roles",
          Self::StayAfterForward => "forwarding",
+         Self::NoDeleteConfirm => "delete confirmation",
          Self::OpenUnloadedUsers => "user links",
          Self::SuperReactions => "super reactions",
          Self::QuickReactions(_) => "quick reactions",
          Self::SoundVolume(_) => "sound volume",
+         Self::Sound(..) => "sounds",
+         Self::IdleTimeout(_) => "idle timeout",
          Self::HiddenGift => "gift button",
          Self::HiddenCalls => "DM call buttons",
          Self::HiddenRow(_) => "DM list rows",
@@ -116,17 +130,34 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 /// per plugin and label, so it stays as small as the plugin list.
 static MISSING: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
 
-/// What plugin `owner` tried to hold on this Discord build and could not.
+/// What plugin `owner` tried to hold on this Discord build and could not, or
+/// holds and lost since.
 pub fn missing(owner: &str) -> Vec<&'static str> {
-   MISSING
+   let mut missing = MISSING
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .iter()
       .filter_map(|(known, what)| (known == owner).then_some(*what))
-      .collect()
+      .collect::<Vec<_>>();
+   let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+   // The row's layout hook goes in at the flush after `take`, so it can still
+   // fail once the hold is taken.
+   let lost = held.iter().filter(|entry| {
+      entry.owner == owner
+         && matches!(entry.hold, Hold::HorizontalServers(_))
+         && !crate::rail_row::ready()
+   });
+   for what in lost.map(|entry| entry.hold.what()) {
+      // A retake that failed noted the same feature already.
+      if !missing.contains(&what) {
+         missing.push(what);
+      }
+   }
+   drop(held);
+   missing
 }
 
-fn note(owner: &str, hold: Hold, taken: bool) {
+fn note(owner: &str, hold: &Hold, taken: bool) {
    let what = hold.what();
    let mut missing = MISSING.lock().unwrap_or_else(PoisonError::into_inner);
    let at = missing
@@ -146,8 +177,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
    let taken = match hold {
       Hold::CollapsedChannels => sidebar::collapse(true),
       Hold::FolderColumn => crate::folder_column::ready(),
+      Hold::HorizontalServers(_) => crate::rail_row::ready(),
       Hold::ExpandRoles => roles::acquire(),
       Hold::StayAfterForward => forward::acquire(),
+      Hold::NoDeleteConfirm => crate::delete_confirm::ready(),
       Hold::OpenUnloadedUsers => user_link::acquire(),
       #[cfg(all(target_os = "linux", x86_desktop))]
       Hold::WheelLineHeight => wheel::acquire(),
@@ -173,6 +206,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::Folders(_) => crate::folder_toggle::ready(),
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
+      Hold::Sound(..) => crate::custom_sounds::ready(),
+      Hold::IdleTimeout(_) => idle_timeout::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
       Hold::Spotify(tweak) => spotify::acquire(tweak),
       Hold::SpotifyPremium => crate::discord::rewrites_responses(),
@@ -187,7 +222,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 => true,
    };
-   note(owner, hold, taken);
+   note(owner, &hold, taken);
    if !taken {
       return None;
    }
@@ -245,7 +280,9 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          Hold::AvatarViewer
          | Hold::FavoriteMedia
          | Hold::FolderColumn
+         | Hold::HorizontalServers(_)
          | Hold::NoMessageFade
+         | Hold::NoDeleteConfirm
          | Hold::NativeTitlebar
          | Hold::CtrlEnterSend
          | Hold::GifPaste
@@ -258,6 +295,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::HiddenRow(_)
          | Hold::NoF1
          | Hold::SoundVolume(_)
+         | Hold::Sound(..)
+         | Hold::IdleTimeout(_)
          | Hold::HiddenCount(_)
          | Hold::CallIdleOff(_) => {},
       }
@@ -287,12 +326,29 @@ fn apply(held: &[Held]) {
    sound_volume::set(held.iter().filter_map(|entry| {
       if let Hold::SoundVolume(percent) = entry.hold { Some(percent) } else { None }
    }));
+   crate::custom_sounds::set(held.iter().filter_map(|entry| {
+      match entry.hold {
+         Hold::Sound(index, ref clip) => Some((index, clip)),
+         _ => None,
+      }
+   }));
+   idle_timeout::set(held.iter().filter_map(|entry| {
+      if let Hold::IdleTimeout(minutes) = entry.hold { Some(minutes) } else { None }
+   }));
    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
    crate::folder_column::enable(held.iter().any(|entry| entry.hold == Hold::FolderColumn));
+   crate::rail_row::enable(held.iter().rev().find_map(|entry| {
+      if let Hold::HorizontalServers(look) = entry.hold {
+         Some(look)
+      } else {
+         None
+      }
+   }));
    #[cfg(x86_desktop)]
    crate::favorite_media::enable(held.iter().any(|entry| entry.hold == Hold::FavoriteMedia));
    #[cfg(target_os = "linux")]
    crate::titlebar::enable(held.iter().any(|entry| entry.hold == Hold::NativeTitlebar));
+   crate::delete_confirm::skip(held.iter().any(|entry| entry.hold == Hold::NoDeleteConfirm));
    #[cfg(x86_desktop)]
    crate::message_fade::enable(held.iter().any(|entry| entry.hold == Hold::NoMessageFade));
    #[cfg(any(x86_desktop, target_os = "macos"))]

@@ -42,7 +42,6 @@ use crate::{
          with_derived,
       },
       selector::{
-         NameSet,
          Selector,
          Target,
       },
@@ -66,6 +65,24 @@ pub struct Sheet {
 }
 
 impl Sheet {
+   /// The final radius shared by all four corners of the root box.
+   #[must_use]
+   pub fn root_radius(&self) -> Option<Len> {
+      let root = Selector::parse("#root::box").ok()?;
+      let mut corners = [None; 4];
+      for rule in &self.rules {
+         if rule.selector != root || rule.block != Block::Set {
+            continue;
+         }
+         for prop in rule.props.iter() {
+            if let Prop::Edge(Edges::Radius, corner, len) = prop {
+               *corners.get_mut(usize::from(*corner))? = Some(*len);
+            }
+         }
+      }
+      corners[0].filter(|&len| corners == [Some(len); 4])
+   }
+
    /// How many rules a sheet may have, one for each selector and each a
    /// color derives: some fifty times what Midnight and system24 have.
    const MOST: usize = 4096;
@@ -119,25 +136,13 @@ impl fmt::Display for Problem {
 }
 
 impl Elements {
-   /// The radius a rule on the root's box gives every box, if the theme sets
-   /// one, which mobile reads as its global radius.
+   /// The root radius when it is the same in both modes.
    #[must_use]
    pub fn root_radius(&self) -> Option<Len> {
-      let mut root = NameSet::default();
-      root.insert_name(b"root");
-      [&self.dark, &self.light].into_iter().find_map(|sheet| {
-         sheet.rules.iter().find_map(|rule| {
-            if rule.target() != Target::Box || rule.required != root {
-               return None;
-            }
-            rule.props.iter().find_map(|prop| {
-               match prop {
-                  Prop::Edge(Edges::Radius, 0, len) => Some(*len),
-                  _ => None,
-               }
-            })
-         })
-      })
+      self
+         .dark
+         .root_radius()
+         .filter(|&len| self.light.root_radius() == Some(len))
    }
 
    /// The element rules of `texts`, read in turn as one sheet, with the
@@ -424,7 +429,10 @@ mod tests {
    use crate::{
       ThemeSpec,
       color::Color,
-      elements::props::Len,
+      elements::{
+         props::Len,
+         selector::Level,
+      },
    };
 
    fn read(css: &str) -> Elements {
@@ -479,6 +487,24 @@ mod tests {
       let scoped = read("* { gap: 1px; }\nbody { --x: 1px; #a { gap: 1px; } }");
       assert_eq!(scoped.problems.len(), 1, "{:?}", scoped.problems);
       ends(&scoped.dark, &["#a"]);
+   }
+
+   #[test]
+   fn an_escaped_brace_is_part_of_an_id() {
+      let found = read("#a #\\{\\} { gap: 1px; }\n#b { gap: 1px; }\n#\\7B { gap: 1px; }");
+      assert_eq!(found.problems.len(), 1, "the hex escape: {:?}", found.problems);
+      ends(&found.dark, &["#a #\\{\\}", "#b"]);
+      let level = |name: &'static [u8]| Level { name, ..Level::EMPTY };
+      assert!(found.dark.rules[0].selector.matches(&[level(b"a"), level(b"{}")]));
+   }
+
+   #[test]
+   fn a_selector_ending_in_a_backslash_is_a_problem() {
+      for css in ["#a\\ { gap: 1px; }", "#a\\\n{ gap: 1px; }", "#\\* { gap: 1px; }"] {
+         let found = read(css);
+         assert!(found.dark.rules.is_empty(), "{css:?}");
+         assert_eq!(found.problems.len(), 1, "{css:?}: {:?}", found.problems);
+      }
    }
 
    /// `var()` is read as the token reader reads it, within its bounds.

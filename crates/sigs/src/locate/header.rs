@@ -1319,3 +1319,34 @@ fn inlined_scale<'st>(ix: &Index<'_>, after: &'st [Step]) -> Option<(Scale, f32,
       ))
    })
 }
+
+/// `node_style(&node) -> &mut StyleRefinement`, the style Discord's node
+/// setters write.
+///
+/// [`NodeText::color`] calls it, then stores a color's `Some` at the style's
+/// `text_color`. Linux has a second copy the header doesn't use.
+pub fn node_style(ix: &Index<'_>, text: &NodeText, text_color: usize) -> Found<usize> {
+   let ret = ix.isa.ret();
+   let some = Op::Store {
+      value:  Value::Imm(1),
+      base:   ret,
+      offset: isize::try_from(text_color).map_err(|err| err.to_string())?,
+      size:   4,
+   };
+   let getters = ix
+      .func(text.color)?
+      .calls()
+      .into_iter()
+      .filter_map(|setter| {
+         let mut steps = ix.func(setter).ok()?.steps().into_iter();
+         let getter = steps.find_map(|step| match step.op {
+            Op::Call(addr) => Some(addr),
+            _ => None,
+         })?;
+         // Skip padding after the call, but never a write to the return register.
+         let next = steps.find(|step| step.op != Op::Other || step.writes & (1 << ret) != 0)?;
+         (next.op == some).then_some(getter)
+      })
+      .collect();
+   only(getters, "the node style getter")
+}

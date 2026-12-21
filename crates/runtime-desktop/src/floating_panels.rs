@@ -109,6 +109,9 @@ struct Drag {
 
 static FLOATING_PANELS: Mutex<Vec<FloatingPanel>> = Mutex::new(Vec::new());
 static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
+static SIZE_REQUESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static FRAME_SIZE: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 /// Whether the press being dispatched landed on a control inside a card. A
 /// card that drags anywhere hears a press after the control under the
 /// pointer does, since the bubble phase runs innermost first, so a mark left
@@ -376,16 +379,26 @@ fn clamp(at: (f32, f32), panel: &FloatingPanel) -> (f32, f32) {
    )
 }
 
-/// Discord's window in points: the OS's answer, or on Linux, where nothing
-/// answers it, what the panels' own stack last measured.
-fn window_size() -> Option<(f32, f32)> {
+/// A plugin can ask for the size before opening its first panel. Linux
+/// needs a full-window listener to measure it on the next pointer move.
+pub fn plugin_window_size() -> Option<(f32, f32)> {
+   if cfg!(all(target_os = "linux", x86_desktop)) && !SIZE_REQUESTED.swap(true, Ordering::Relaxed) {
+      crate::modal::refresh_overlays();
+   }
+   window_size()
+}
+
+/// Discord's window in the points GPUI uses for floating panels.
+pub fn window_size() -> Option<(f32, f32)> {
    let asked = phoenix_ui_desktop::window_size();
+   #[cfg(target_os = "macos")]
+   let asked = asked.or_else(|| *FRAME_SIZE.lock().unwrap_or_else(PoisonError::into_inner));
    #[cfg(all(target_os = "linux", x86_desktop))]
    let asked = asked.or_else(crate::window_track::size);
    asked
 }
 
-fn window_height() -> Option<f32> {
+pub fn window_height() -> Option<f32> {
    window_size().map(|(_, height)| height)
 }
 
@@ -540,12 +553,19 @@ fn toggle_minimized(panel: u64) {
 }
 
 /// Every panel, stacked over the window in one absolutely positioned
-/// container, or `None` when there are none.
+/// container, or `None` when there are none and nothing is to be measured.
 ///
 /// # Safety
 ///
 /// Called during a GPUI render with its live `window` and `app` pointers.
 pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+   // AppKit geometry is main-thread only. A worker holding the JS lock
+   // must not block on the UI thread to read it.
+   #[cfg(target_os = "macos")]
+   {
+      *FRAME_SIZE.lock().unwrap_or_else(PoisonError::into_inner) =
+         phoenix_ui_desktop::window_size();
+   }
    let dragging = step_drag();
    let drawn: Vec<Drawn> = panels()
       .iter()
@@ -567,7 +587,11 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    // table the draw registers into again, so each frame drops the tables of
    // panels the list no longer holds.
    crate::modal::retain_panel_actions(&drawn.iter().map(|panel| panel.id).collect::<Vec<u64>>());
-   if drawn.is_empty() {
+   // Plugins and the server row can need this stack's bounds without a panel.
+   let measures = cfg!(all(target_os = "linux", x86_desktop))
+      && (SIZE_REQUESTED.load(Ordering::Relaxed) || crate::elements::pads_body());
+   if drawn.is_empty() && !measures {
+      crate::modal::take_panel_menu(window, app);
       return None;
    }
    // The container spans the window but carries no background and takes no
@@ -592,6 +616,9 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       {
          stack = gpui::push_div(stack, frame);
       }
+   }
+   if let Some(menu) = crate::modal::take_panel_menu(window, app) {
+      stack = gpui::push_div(stack, menu);
    }
    if dragging {
       crate::modal::schedule_next_frame(window, app);

@@ -145,10 +145,16 @@ names! {
       /// Open server folders show in a column beside the server rail, each under its own
       /// tile, and the rail keeps only the tiles. Desktop only.
       FolderColumn = "folder-column",
+      /// The server rail runs across the top of the window, with the channels and the chat
+      /// below it. [`horizontal_servers`] names the other looks. Desktop only.
+      HorizontalServers = "horizontal-servers",
       /// Profile popouts draw every role in their list, not just the ones that fit.
       ExpandProfileRoles = "expand-profile-roles",
       /// Forwarding to one destination keeps the current channel open.
       StayAfterForward = "stay-after-forward",
+      /// Discord's own Delete on a message deletes it without asking, as it does on Desktop
+      /// with Shift held. Requires the `discord_write` grant.
+      NoDeleteConfirm = "no-delete-confirm",
       /// Stops F1 from opening Discord's help page.
       NoF1 = "no-f1",
       /// A clicked mention of someone Discord has not loaded fetches their
@@ -200,6 +206,36 @@ names! {
    }
 }
 
+/// Where the servers of the row of [`horizontal_servers`] sit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowAlign {
+   /// Where the row begins: its left end, or its right one when reversed.
+   #[default]
+   Start,
+   Center,
+   End,
+}
+
+/// The `tweaks.take` name of [`Tweak::HorizontalServers`] at the window's
+/// `bottom` or top, its servers placed by `align`, Home first from the left or
+/// from the right with `reverse`. The last one taken wins.
+#[must_use]
+pub fn horizontal_servers(bottom: bool, align: RowAlign, reverse: bool) -> String {
+   let mut name = Tweak::HorizontalServers.name().to_owned();
+   if bottom {
+      name.push_str(":bottom");
+   }
+   match align {
+      RowAlign::Start => {},
+      RowAlign::Center => name.push_str(":center"),
+      RowAlign::End => name.push_str(":end"),
+   }
+   if reverse {
+      name.push_str(":reverse");
+   }
+   name
+}
+
 /// The `tweaks.take` name that shows `count` quick reactions (1 to 20) in
 /// Desktop's message hover bar in place of 3.
 #[must_use]
@@ -219,6 +255,16 @@ pub fn sound_volume(percent: u8) -> String {
 #[must_use]
 pub fn stream_codecs(video: &str, fallback: &str, audio: &str, force: bool) -> String {
    format!("stream-codecs:{video}:{fallback}:{audio}:{force}")
+}
+
+/// The `tweaks.take` name that sets Discord's go-idle timeout on Windows.
+///
+/// Discord goes idle after `minutes` without input, or never for 0. It goes
+/// idle after 10 minutes on its own and this only puts that off, so 1 to 9 are
+/// refused. The longest any plugin holds wins, with 0 longest.
+#[must_use]
+pub fn idle_timeout(minutes: u16) -> String {
+   format!("idle-timeout-{minutes}")
 }
 
 names! {
@@ -245,6 +291,30 @@ names! {
       Relationships = "relationships",
       /// `/channels/{channel}/messages/{message}/reactions/{emoji}/@me`
       Reaction = "reaction",
+   }
+}
+
+names! {
+   /// Discord's own rows in its context menus, which `ui.action.place` puts a row next to.
+   MenuRow {
+      /// Whichever row the message menu starts with, which phones take a row `before`.
+      First = "first",
+      /// Mark As Read, on people, channels and group DMs.
+      MarkRead = "mark-read",
+      /// Mute or Unmute, on a channel, category, group DM or server.
+      Mute = "mute",
+      /// A server's Privacy Settings.
+      Privacy = "privacy",
+      /// A server member's Roles.
+      Roles = "roles",
+      CloseDm = "close-dm",
+      LeaveGroup = "leave-group",
+      /// A message's Copy Text.
+      CopyText = "copy-text",
+      /// A message's Copy Message Link.
+      CopyLink = "copy-link",
+      /// A message's Delete Message.
+      Delete = "delete",
    }
 }
 
@@ -288,6 +358,23 @@ names! {
       ChannelEnd = "channel-end",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
+      /// Above a message's content, on Desktop. The id is the message's, and each piece's text is
+      /// an earlier version, oldest first, drawn dimmed in the message's type with Discord's
+      /// "(edited)" after it. Hosts from before it refuse it as `not-found-in-this-build`.
+      MessageEdits = "message-edits",
+      /// A message's row, on Desktop. The id is the message's. Pieces are not drawn: the tint
+      /// washes the row's background, its alpha the strength. Hosts from before it refuse it as
+      /// `not-found-in-this-build`.
+      MessageRow = "message-row",
+      /// The toolbar over a hovered message, on Desktop. The id is the message's. Pieces are not
+      /// drawn: answering at all hides Discord's own buttons there, like for a message that is
+      /// gone, and leaves those of `ui.add_message_button`. Hosts from before it refuse it as
+      /// `not-found-in-this-build`.
+      MessageToolbar = "message-toolbar",
+      /// A message's pictures, videos, stickers and emoji, on Desktop. The id is the message's.
+      /// Pieces are not drawn: answering at all draws them in gray, each in color while the
+      /// pointer is on it. Hosts from before it refuse it as `not-found-in-this-build`.
+      MessageMedia = "message-media",
    }
 }
 
@@ -373,11 +460,22 @@ impl<'a> UserSettings<'a> {
    /// `status.show_current_game`, which Discord takes as on when unset.
    #[must_use]
    pub fn shows_current_game(&self) -> Option<bool> {
-      let value = message(self.0, 11).and_then(|status| message(status, 3))?;
+      self.wrapped_bool(11, 3)
+   }
+
+   fn wrapped_bool(&self, section: u64, key: u64) -> Option<bool> {
+      let value = message(message(self.0, section)?, key)?;
       Some(
          fields(value)
             .any(|(number, field)| number == 1 && matches!(field, Field::Varint(on) if on != 0)),
       )
+   }
+
+   /// `voice_and_video.disable_stream_previews`, which Discord takes as off
+   /// when unset.
+   #[must_use]
+   pub fn disables_stream_previews(&self) -> bool {
+      self.wrapped_bool(5, 10).unwrap_or(false)
    }
 }
 

@@ -259,6 +259,7 @@ impl Patches {
          let skip_action_placement =
             self.match_prop_patches(&named, &created, &mut patch_ops, &mut list_updates);
          self.notify_watchers(&named);
+         self.answer_delete(&named, &mut patch_ops);
          self.learn(&named, &ops, &created);
          self.anchor(
             named,
@@ -414,7 +415,7 @@ impl Patches {
             .unwrap_or_default()
             .to_owned();
          for target in Target::ALL {
-            if skip_action_placement && target == Target::Action {
+            if skip_action_placement && matches!(target, Target::Action | Target::ActionTop) {
                continue;
             }
             if !target.matches(&aid) {
@@ -428,6 +429,18 @@ impl Patches {
                self.rust_heights.insert(id, height.clone());
             }
             if let Some(parent) = self.place(target, id, mine) {
+               touched.insert(parent);
+            }
+         }
+      }
+      for (id, (kind, _)) in created {
+         if **kind == ViewKind::Sheet {
+            self
+               .anchors
+               .entry(Target::ChannelAction)
+               .or_default()
+               .insert(*id);
+            if let Some(parent) = self.place(Target::ChannelAction, *id, mine) {
                touched.insert(parent);
             }
          }
@@ -478,6 +491,9 @@ impl Patches {
       let (mut orphans, parents) = self.drop_deleted(deleted);
       touched.extend(parents);
       self.drop_held(deleted);
+      // A replacement modal may reuse the hidden one's id.
+      self.confirmations
+         .retain(|_, q| !deleted.contains(&q.modal) && !created.contains_key(&q.modal));
       let renamed = renamed
          .into_iter()
          .filter(|id| !created.contains_key(id) && self.mirror.exists(*id))

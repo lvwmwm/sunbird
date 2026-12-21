@@ -1,5 +1,6 @@
 //! Sections, rows and text fields built from Phoenix's captured layouts.
 
+pub use phoenix_ui_mobile::is_radius;
 use phoenix_ui_mobile::{
    Prop,
    Props,
@@ -21,6 +22,7 @@ use crate::settings::{
    Press,
    Slot,
    cards::{
+      SURFACE,
       column,
       label,
       node,
@@ -36,18 +38,6 @@ use crate::settings::{
       text,
    },
 };
-
-const RADII: [Prop; 5] = [
-   Prop::RADIUS,
-   Prop::RADIUS_TOP_LEFT,
-   Prop::RADIUS_TOP_RIGHT,
-   Prop::RADIUS_BOTTOM_LEFT,
-   Prop::RADIUS_BOTTOM_RIGHT,
-];
-
-pub fn is_radius(key: Prop) -> bool {
-   RADII.contains(&key)
-}
 
 pub fn section(title: &str, rows: Vec<Tree>) -> Tree {
    section_with_title(title, rows, None)
@@ -195,14 +185,13 @@ fn notice_row(value: &str, danger: bool) -> Tree {
 }
 
 /// `root > row > [icon, column > [title, subtitle], wrap > track > knob]`.
-/// Pressing the row runs `press`, pressing the switch runs `toggle`.
 pub fn switch_row(
    icon: Option<&str>,
    title: &str,
    subtitle: Option<&str>,
    on: bool,
-   press: Press,
    toggle: Press,
+   extra: Option<Tree>,
 ) -> Tree {
    let layouts = templates();
    let mut root = Tree::from_template(&layouts.switch_row);
@@ -217,7 +206,7 @@ pub fn switch_row(
       Prop::ACCESSIBILITY_ID,
       Some(text(&format!("phoenix-{title}"))),
    );
-   root.press = Some(press);
+   root.press = Some(toggle);
    let Some(row) = root.kids.first_mut() else {
       return root;
    };
@@ -237,8 +226,16 @@ pub fn switch_row(
          None => column.kids.truncate(1),
       }
    }
-   if let Some(track) = row.kids.get_mut(2).and_then(|wrap| wrap.kids.first_mut()) {
-      configure_switch(track, on, toggle);
+   if let Some(wrap) = row.kids.get_mut(2) {
+      if let Some(track) = wrap.kids.first_mut() {
+         configure_switch(track, on, toggle);
+      }
+      if let Some(extra) = extra {
+         wrap.set(prop!("direction"), Some(text("row")));
+         wrap.set(prop!("align"), Some(text("center")));
+         wrap.set(Prop::GAP, Some(Value::F64(6.0)));
+         wrap.kids.insert(0, extra);
+      }
    }
    if icon.is_none() {
       row.kids.remove(0);
@@ -259,7 +256,7 @@ pub fn switch_widget(on: bool, toggle: Press, label: &str) -> Option<Tree> {
 }
 
 /// A titled slider in Phoenix's settings group, `value` of `steps` positions.
-pub fn slider_row(title: &str, value: u16, steps: u16, slot: Slot, press: Press) -> Tree {
+pub fn slider_row(title: &str, value: u16, steps: u16, slot: Slot) -> Tree {
    let mut slider = node(
       ViewKind::Slider,
       vec![
@@ -275,36 +272,15 @@ pub fn slider_row(title: &str, value: u16, steps: u16, slot: Slot, press: Press)
       ],
       Vec::new(),
    );
-   slider.press = Some(press);
-   slider.slot = Some(slot);
+   slider.slot = Some(slot.clone());
    let mut title = label(title, 16.0, 500, Color::Text.argb());
    title.slot = Some(slot);
    let mut root = column(6.0, vec![title, slider]);
    root.set(
       prop!("background"),
-      Some(Value::I64(template_color(0x1497_979F))),
+      Some(Value::I64(template_color(SURFACE))),
    );
    root.set(Prop::PADDING, Some(Value::Rect([12.0, 10.0, 12.0, 10.0])));
-   root
-}
-
-/// [`switch_row`] with `extra` before its switch, for a row's settings button.
-pub fn switch_row_extra(
-   icon: Option<&str>,
-   title: &str,
-   subtitle: Option<&str>,
-   on: bool,
-   press: Press,
-   toggle: Press,
-   extra: Tree,
-) -> Tree {
-   let mut root = switch_row(icon, title, subtitle, on, press, toggle);
-   if let Some(wrap) = root.kids.first_mut().and_then(|row| row.kids.last_mut()) {
-      wrap.set(prop!("direction"), Some(Value::Str("row".to_owned())));
-      wrap.set(prop!("align"), Some(Value::Str("center".to_owned())));
-      wrap.set(Prop::GAP, Some(Value::F64(6.0)));
-      wrap.kids.insert(0, extra);
-   }
    root
 }
 
