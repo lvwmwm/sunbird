@@ -972,7 +972,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::EditTheme(file) => themes::edit(file),
          Action::ThemeSettings(file) => themes::open_settings(file),
          Action::OpenIconPack(folder) => themes::open_icon_pack(folder),
-         Action::DeleteIconPack(folder) => themes::delete_icon_pack(folder),
+         Action::DeleteIconPack(folder) => themes::confirm_delete_icon_pack(folder),
          Action::OpenThemesFolder => themes::open_folder(),
          Action::OpenPluginsFolder => plugins::open_folder(),
          Action::InstallCatalog(name) => {

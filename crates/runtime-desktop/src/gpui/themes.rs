@@ -1044,6 +1044,16 @@ fn pack_card(b: &Builder, pack: &icon_packs::Pack, active: Option<&str>) -> RawD
    ) {
       b.push_any(&mut head, &mut gear);
    }
+   if let Some(mut trash) = b.tinted_icon_button(
+      &format!("sunbird-icon-pack-delete-{}", pack.folder),
+      TRASH_SVG,
+      "Uninstall",
+      "Uninstall",
+      b.theme.danger,
+      Action::DeleteIconPack(pack.folder.clone()),
+   ) {
+      b.push_any(&mut head, &mut trash);
+   }
    head = b.push_div(
       head,
       b.switch_row(
@@ -1141,6 +1151,44 @@ pub(super) fn open_icon_pack(folder: String) {
                }),
             },
          ]),
+      ],
+      frames:   Vec::new(),
+   });
+   let _ = page_id.set(id);
+}
+
+/// Asks before uninstalling `folder`: importing it again brings it back.
+pub(super) fn confirm_delete_icon_pack(folder: String) {
+   use crate::modal::{
+      ModalButton,
+      ModalSection,
+      PageModalSpec,
+   };
+
+   let page_id = Arc::new(OnceLock::<u64>::new());
+   let close_id = Arc::clone(&page_id);
+   let deleted = folder.clone();
+   let id = crate::modal::open_page(PageModalSpec {
+      title:    format!("Delete icon pack {folder}?"),
+      sections: vec![
+         ModalSection::Text {
+            title: None,
+            text:  "The pack is removed from the icon-packs folder. Import it again to get it back."
+               .to_owned(),
+         },
+         ModalSection::Footer(vec![ModalButton {
+            label:    "Delete".to_owned(),
+            icon:     None,
+            size:     None,
+            danger:   true,
+            primary:  false,
+            on_press: Arc::new(move || {
+               if let Some(&id) = close_id.get() {
+                  crate::modal::close_page(id);
+               }
+               delete_icon_pack(deleted.clone());
+            }),
+         }]),
       ],
       frames:   Vec::new(),
    });
