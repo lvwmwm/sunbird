@@ -54,6 +54,15 @@ static SHOWING: Mutex<Option<String>> = Mutex::new(None);
 /// The Sunbird home the packs live in, from the loader's start.
 static HOME: OnceLock<PathBuf> = OnceLock::new();
 
+/// One pack mutation at a time: the settings page runs each in its own worker,
+/// and overlapping reloads could publish another's selection.
+static MUTATIONS: Mutex<()> = Mutex::new(());
+
+fn mutate<T>(change: impl FnOnce() -> T) -> T {
+   let _guard = MUTATIONS.lock().unwrap_or_else(PoisonError::into_inner);
+   change()
+}
+
 /// Bumped for each load. GPUI caches an asset by path, so a switched pack's
 /// icons get new paths instead of the old pack's cached bytes.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -113,30 +122,38 @@ pub fn load(home: &Path) {
 /// Makes pack `folder` the showing one, or Discord's own icons for `None`.
 pub fn set_active(folder: Option<&str>) -> Result<(), String> {
    let home = home()?;
-   shared::set_active(home, folder)?;
-   load(home);
-   Ok(())
+   mutate(|| {
+      shared::set_active(home, folder)?;
+      load(home);
+      Ok(())
+   })
 }
 
 /// Saves `manifest` as a pack named after it or `hint`, replacing that pack,
 /// and returns its name.
 pub fn install(hint: &str, manifest: &[u8]) -> Result<String, String> {
    let home = home()?;
-   let name = shared::install(home, hint, manifest)?;
-   load(home);
-   Ok(name)
+   mutate(|| {
+      let name = shared::install(home, hint, manifest)?;
+      load(home);
+      Ok(name)
+   })
 }
 
 /// Deletes pack `folder` and turns it off.
 pub fn remove(folder: &str) -> Result<(), String> {
    let home = home()?;
-   shared::uninstall(home, folder)?;
-   if shared::active(home).as_deref() == Some(folder) {
-      set_active(None)?;
-   } else {
+   mutate(|| {
+      shared::uninstall(home, folder)?;
+      let saved = if shared::active(home).as_deref() == Some(folder) {
+         shared::set_active(home, None)
+      } else {
+         Ok(())
+      };
+      // The pack is gone from disk either way, so the loaded state follows.
       load(home);
-   }
-   Ok(())
+      saved
+   })
 }
 
 /// The active pack's picture for Phoenix icon `name`, as SVG source.
@@ -201,7 +218,7 @@ fn resolve(pack: &Path, value: &str) -> Option<Vec<u8>> {
    if value.is_empty() || value.starts_with('/') || has_scheme(value) {
       return None;
    }
-   std::fs::read(pack.join(value)).ok()
+   shared::read_capped(&shared::inside(pack, value)?)
 }
 
 #[cfg(test)]
@@ -216,12 +233,5 @@ mod tests {
       let wrapped = String::from_utf8(drawable(png)).unwrap();
       assert!(wrapped.contains("image/png;base64,"));
       assert!(wrapped.starts_with("<svg"));
-   }
-
-   #[test]
-   fn a_pack_folder_is_slugged_from_its_name() {
-      assert_eq!(slug("Solar Duotone"), "solar-duotone");
-      assert_eq!(slug("  Mud's Pack!  "), "mud-s-pack");
-      assert_eq!(slug("!!!"), "");
    }
 }

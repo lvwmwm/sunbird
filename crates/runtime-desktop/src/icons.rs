@@ -142,8 +142,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       let _ = ORIG_LOAD.set(orig);
       log::info!("desktop icons: hooked the asset loader @ {load:#x}");
    }
-   // `Svg::path` is where Mana icons are resolved, before the asset loader.
-   if let Some(target) = crate::gpui::svg_path_target()
+   // `Svg::path` is where Mana icons are resolved, before the asset loader,
+   // and the pack paths it hands out are served by the loader hook above.
+   if ORIG_LOAD.get().is_some()
+      && let Some(target) = crate::gpui::svg_path_target()
       && let Some(orig) = unsafe {
          crate::hook_sret::<SvgPathFn>(
             image,

@@ -188,13 +188,12 @@ fn save(name: &str, bytes: &[u8]) -> Result<String, String> {
 }
 
 /// Imports `bytes` as `name`: a theme, unless they are a JSON icon pack
-/// manifest, which is installed as a pack instead.
+/// manifest (an `icons` object), which is installed as a pack instead.
 fn import_any(name: &str, bytes: &[u8]) -> Result<String, String> {
-   let json = bytes
-      .iter()
-      .find(|byte| !byte.is_ascii_whitespace())
-      .is_some_and(|byte| *byte == b'{');
-   if json {
+   let pack = serde_json::from_slice::<Value>(bytes)
+      .ok()
+      .is_some_and(|value| value.get("icons").is_some_and(Value::is_object));
+   if pack {
       icon_packs::install(name, bytes)
    } else {
       save(name, bytes)

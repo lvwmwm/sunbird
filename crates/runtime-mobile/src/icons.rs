@@ -16,7 +16,6 @@ use std::{
       atomic::{
          AtomicBool,
          AtomicU64,
-         AtomicUsize,
          Ordering,
       },
    },
@@ -46,8 +45,8 @@ static SHOWING: Mutex<Option<String>> = Mutex::new(None);
 /// started as.
 static SHOWN: LazyLock<Mutex<HashMap<i32, String>>> =
    LazyLock::new(|| Mutex::new(HashMap::new()));
-/// How many entries SHOWN has, so batches can skip its lock.
-static SHOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Whether any pack is installed, so batches are tracked before one is shown.
+static ANY_PACK: AtomicBool = AtomicBool::new(false);
 /// Bumped when the pack showing changes, so the next flush sends it again.
 static FLUSH: AtomicU64 = AtomicU64::new(0);
 /// The FLUSH value already sent.
@@ -56,6 +55,12 @@ static FLUSHED: AtomicU64 = AtomicU64::new(0);
 /// Whether an icon pack is showing.
 pub fn active() -> bool {
    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Whether a batch may hold icons worth tracking: a pack is showing, or one
+/// is installed and could be turned on.
+pub fn tracking() -> bool {
+   ACTIVE.load(Ordering::Relaxed) || ANY_PACK.load(Ordering::Relaxed)
 }
 
 /// Every pack found, in folder order.
@@ -77,6 +82,7 @@ pub fn showing() -> Option<String> {
 /// Loads every pack, then the one `icons.json` names.
 pub fn load(home: &Path) {
    let found = icon_packs::find(home, |path, value| resolve(path, value));
+   ANY_PACK.store(!found.packs.is_empty(), Ordering::Relaxed);
    *PACKS.lock().unwrap_or_else(PoisonError::into_inner) = found.packs;
    let active = icon_packs::active(home).filter(|name| found.manifests.contains_key(name));
    let mut icons = BTreeMap::new();
@@ -142,12 +148,14 @@ pub fn download(home: &Path, url: &str) -> Result<String, String> {
 /// Deletes pack `folder` and turns it off.
 pub fn remove(home: &Path, folder: &str) -> Result<(), String> {
    icon_packs::uninstall(home, folder)?;
-   if icon_packs::active(home).as_deref() == Some(folder) {
-      set_active(home, None)?;
+   let saved = if icon_packs::active(home).as_deref() == Some(folder) {
+      icon_packs::set_active(home, None)
    } else {
-      load(home);
-   }
-   Ok(())
+      Ok(())
+   };
+   // The pack is gone from disk either way, so the loaded state follows.
+   load(home);
+   saved
 }
 
 /// Sends every node holding a pack icon again, so the pack showing applies.
@@ -156,22 +164,30 @@ pub fn flush() {
    if wanted == FLUSHED.load(Ordering::Relaxed) {
       return;
    }
-   let updates = {
+   // The ids first, then each chunk's URIs read under the same UI lock as its
+   // send, so a guest update cannot slip between the snapshot and the send.
+   let ids = {
       let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
-      shown
-         .iter()
-         .map(|(id, name)| Op::Update {
-            id:    *id,
-            props: vec![(
-               Prop::URI,
-               Value::Str(format!("res://{name}")),
-            )],
-         })
-         .collect::<Vec<_>>()
+      shown.keys().copied().collect::<Vec<_>>()
    };
    let mut sent = true;
-   for chunk in updates.chunks(64) {
-      sent &= crate::bridge::apply_ops_with(|| encode(chunk));
+   for chunk in ids.chunks(64) {
+      sent &= crate::bridge::apply_ops_with(|| {
+         let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+         let updates = chunk
+            .iter()
+            .filter_map(|id| {
+               shown.get(id).map(|name| Op::Update {
+                  id:    *id,
+                  props: vec![(
+                     Prop::URI,
+                     Value::Str(format!("res://{name}")),
+                  )],
+               })
+            })
+            .collect::<Vec<_>>();
+         encode(&updates)
+      });
    }
    if sent {
       FLUSHED.store(wanted, Ordering::Relaxed);
@@ -180,7 +196,6 @@ pub fn flush() {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-         SHOWN_COUNT.store(0, Ordering::Relaxed);
       }
    }
 }
@@ -194,18 +209,14 @@ fn resolve(pack: &Path, value: &str) -> Option<String> {
    if value.is_empty() || value.starts_with('/') || icon_packs::has_scheme(value) {
       return None;
    }
-   let path = pack.join(value);
-   #[cfg(target_os = "ios")]
-   let bytes = std::fs::read(&path).ok()?;
+   let path = icon_packs::inside(pack, value)?;
    #[cfg(target_os = "ios")]
    {
-      if bytes.len() > MAX_DATA {
-         return None;
-      }
       use base64::{
          Engine,
          engine::general_purpose::STANDARD,
       };
+      let bytes = icon_packs::read_capped(&path)?;
       let mime = match path.extension().and_then(std::ffi::OsStr::to_str) {
          Some("svg") => "image/svg+xml",
          Some("jpg" | "jpeg") => "image/jpeg",
@@ -213,7 +224,9 @@ fn resolve(pack: &Path, value: &str) -> Option<String> {
          Some("webp") => "image/webp",
          _ => "image/png",
       };
-      Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+      let url = format!("data:{mime};base64,{}", STANDARD.encode(bytes));
+      // The limit holds for the finished URL, as it does for a manifest's.
+      return (url.len() <= MAX_DATA).then_some(url);
    }
    #[cfg(target_os = "android")]
    {
@@ -247,12 +260,8 @@ fn file_uri(path: &Path) -> String {
 /// holding one so a pack change can update them.
 pub fn swap_icons(ops: &mut [Op]) -> bool {
    let showing = active();
-   let tracking = showing || SHOWN_COUNT.load(Ordering::Relaxed) > 0;
-   if !tracking {
-      return false;
-   }
    let icons = ICONS.lock().unwrap_or_else(PoisonError::into_inner);
-   let mut shown = tracking.then(|| SHOWN.lock().unwrap_or_else(PoisonError::into_inner));
+   let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
    let mut changed = false;
    for op in ops {
       match op {
@@ -265,31 +274,21 @@ pub fn swap_icons(ops: &mut [Op]) -> bool {
                   continue;
                };
                if let Some(name) = uri.strip_prefix("res://") {
-                  if let Some(shown) = &mut shown
-                     && shown.insert(*id, name.to_owned()).is_none()
-                  {
-                     SHOWN_COUNT.fetch_add(1, Ordering::Relaxed);
-                  }
+                  shown.insert(*id, name.to_owned());
                   if showing
                      && let Some(icon) = icons.get(&phoenix_themes::icon_name(name))
                   {
                      *uri = icon.clone();
                      changed = true;
                   }
-               } else if let Some(shown) = &mut shown
-                  && shown.remove(id).is_some()
-               {
-                  SHOWN_COUNT.fetch_sub(1, Ordering::Relaxed);
+               } else {
+                  shown.remove(id);
                }
             }
          },
          Op::Delete { ids } => {
-            if let Some(shown) = &mut shown {
-               for id in ids {
-                  if shown.remove(id).is_some() {
-                     SHOWN_COUNT.fetch_sub(1, Ordering::Relaxed);
-                  }
-               }
+            for id in ids {
+               shown.remove(id);
             }
          },
          _ => {},

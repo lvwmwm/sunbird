@@ -138,7 +138,7 @@ fn scale_radii(ops: &mut [Op]) -> bool {
 
 /// `action` with the theme's radius scale applied to its batch.
 pub fn apply_batch(action: Action, batch: &[u8]) -> Action {
-   if radius() == 100 && !crate::icons::active() {
+   if radius() == 100 && !crate::icons::tracking() {
       return action;
    }
    match action {

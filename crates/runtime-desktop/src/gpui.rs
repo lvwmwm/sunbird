@@ -2399,9 +2399,14 @@ type SvgIntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut RawSvg) -> *mu
 
 static SVG: OnceLock<SvgSymbols> = OnceLock::new();
 
+/// `Svg::path`'s own address in Discord's image, before [`sret_wrap`] gives it
+/// the arm64 trampoline: hooks need code inside the image, and the wrapper is
+/// a separate allocation.
+static SVG_PATH: OnceLock<usize> = OnceLock::new();
+
 /// Where `Svg::path` starts, which the loader hooks to redirect Mana icons.
 pub fn svg_path_target() -> Option<usize> {
-   SVG.get().map(|svg| svg.path as usize)
+   SVG_PATH.get().copied()
 }
 
 /// Resolves the `Svg` builders, after [`locate()`].
@@ -2439,6 +2444,7 @@ pub fn locate_svg(ix: &crate::located::LazyIndex<'_>) {
          style_box: found.style_box,
       }
    };
+   let _ = SVG_PATH.set(found.path);
    let _ = SVG.set(symbols);
    log::info!("desktop gpui: resolved Svg builders {found:x?}");
 }

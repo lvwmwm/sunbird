@@ -173,6 +173,27 @@ pub fn has_scheme(value: &str) -> bool {
    })
 }
 
+/// `value` under `pack`, canonical, or `None` when it leaves it, through `..`
+/// or a symlink.
+pub fn inside(pack: &Path, value: &str) -> Option<PathBuf> {
+   let root = pack.canonicalize().ok()?;
+   let path = pack.join(value).canonicalize().ok()?;
+   path.starts_with(&root).then_some(path)
+}
+
+/// At most [`MAX_DATA`] bytes of `path`, read no further.
+pub fn read_capped(path: &Path) -> Option<Vec<u8>> {
+   use std::io::Read as _;
+
+   let mut bytes = Vec::new();
+   std::fs::File::open(path)
+      .ok()?
+      .take(MAX_DATA as u64 + 1)
+      .read_to_end(&mut bytes)
+      .ok()?;
+   (bytes.len() <= MAX_DATA).then_some(bytes)
+}
+
 #[cfg(test)]
 mod tests {
    use super::{

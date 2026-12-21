@@ -346,6 +346,7 @@ fn download_icon(url: &str) -> Result<String, String> {
       .map(|state| state.home.clone())
       .ok_or("Phoenix has not started")?;
    let name = crate::icons::download(&home, url)?;
+   crate::icons::flush();
    Ok(format!("Imported {name}"))
 }
 
@@ -356,6 +357,7 @@ fn install_icon(file: &str, bytes: &[u8]) -> Result<String, String> {
       .ok_or("Phoenix has not started")?;
    let hint = file.trim_end_matches(".json");
    let name = crate::icons::install(&home, hint, bytes)?;
+   crate::icons::flush();
    Ok(format!("Imported {name}"))
 }
 
