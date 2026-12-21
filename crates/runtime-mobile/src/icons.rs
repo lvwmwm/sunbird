@@ -1,7 +1,7 @@
 //! Icon packs: an icon is a packaged asset name or a size-capped `data:` URL,
 //! never a network fetch. A pack names icons by Phoenix's own names or by
-//! Discord's React Native asset names, which resolve through the app's alias
-//! table where it ships one.
+//! Discord's React Native asset names, which the shared naming rule turns
+//! into Phoenix names.
 
 use std::{
    collections::{
@@ -36,9 +36,6 @@ use phoenix_wire::Value;
 const MAX_DATA: usize = 128 * 1024;
 const CONFIG: &str = "icons.json";
 const MANIFEST: &str = "manifest.json";
-/// The app's table of Phoenix names to React Native asset paths.
-#[cfg(target_os = "android")]
-const ALIASES: &str = "assets/phoenix_fat_client_aliases.txt";
 
 /// The icons of the pack showing, by Phoenix icon name.
 static ICONS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
@@ -160,9 +157,9 @@ pub fn load(home: &Path) {
    if let Some((path, manifest)) = active.as_ref().and_then(|name| manifests.get(name)) {
       for (key, value) in &manifest.icons {
          if let Some(icon) = resolve(path, value) {
-            for name in phoenix_names(key) {
-               icons.entry(name).or_insert_with(|| icon.clone());
-            }
+            icons
+               .entry(phoenix_themes::icon_name(key))
+               .or_insert_with(|| icon.clone());
          }
       }
    }
@@ -306,112 +303,6 @@ fn active_name(home: &Path) -> Option<String> {
    serde_json::from_slice::<Config>(&bytes).ok()?.active
 }
 
-/// The Phoenix names a pack key stands for: its own name, or every alias
-/// entry ending in a React Native name, then the naming rule.
-fn phoenix_names(key: &str) -> Vec<String> {
-   if key.starts_with("ic_mana_") {
-      return vec![key.to_owned()];
-   }
-   let wanted = normalized(key);
-   let mut names = aliases()
-      .iter()
-      .filter(|(token, _)| token.ends_with(wanted.as_str()))
-      .map(|(_, name)| name.clone())
-      .collect::<Vec<_>>();
-   names.push(heuristic(key));
-   names.sort();
-   names.dedup();
-   names
-}
-
-/// `AccessibilityIcon` to `ic_mana_accessibility`, the naming both clients
-/// mostly share.
-fn heuristic(key: &str) -> String {
-   let mut words = Vec::new();
-   let mut word = String::new();
-   let mut upper = false;
-   for letter in key.chars() {
-      if !letter.is_ascii_alphanumeric() {
-         if !word.is_empty() {
-            words.push(std::mem::take(&mut word));
-         }
-         upper = false;
-      } else if letter.is_ascii_uppercase() && !upper && !word.is_empty() {
-         words.push(std::mem::take(&mut word));
-         word.push(letter.to_ascii_lowercase());
-         upper = true;
-      } else {
-         word.push(letter.to_ascii_lowercase());
-         upper = letter.is_ascii_uppercase();
-      }
-   }
-   if !word.is_empty() {
-      words.push(word);
-   }
-   words.retain(|word| word != "icon");
-   format!("ic_mana_{}", words.join("_"))
-}
-
-fn normalized(name: &str) -> String {
-   name
-      .chars()
-      .filter(char::is_ascii_alphanumeric)
-      .map(|letter| letter.to_ascii_lowercase())
-      .collect()
-}
-
-/// The app's alias table, normalized React Native path to Phoenix name.
-#[cfg(target_os = "android")]
-fn aliases() -> &'static BTreeMap<String, String> {
-   use std::sync::OnceLock;
-
-   static TABLE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-   TABLE.get_or_init(|| {
-      read_aliases().unwrap_or_else(|err| {
-         log::warn!("icons: {err}, React Native names fall back to the naming rule");
-         BTreeMap::new()
-      })
-   })
-}
-
-#[cfg(target_os = "android")]
-fn read_aliases() -> Result<BTreeMap<String, String>, String> {
-   use crate::host::{
-      Map,
-      base_apk,
-   };
-
-   let apk = base_apk().map_err(|err| err.to_string())?;
-   let map = Map::open(&apk).map_err(|err| err.to_string())?;
-   let records = patcher::zip::read_from(map.bytes()).map_err(|err| err.to_string())?;
-   let record = records
-      .iter()
-      .find(|record| record.name == ALIASES)
-      .ok_or_else(|| format!("{ALIASES} is not in the APK"))?;
-   let contents = record.contents(map.bytes()).map_err(|err| err.to_string())?;
-   let text = String::from_utf8_lossy(&contents);
-   let mut table = BTreeMap::new();
-   for line in text.lines() {
-      let mut words = line.split_whitespace();
-      let (Some(_kind), Some(name), Some(token)) = (words.next(), words.next(), words.next())
-      else {
-         continue;
-      };
-      if name.starts_with("ic_mana_") {
-         table.insert(token.to_owned(), name.to_owned());
-      }
-   }
-   Ok(table)
-}
-
-/// No alias table ships outside the Android app, so only the naming rule
-/// applies there.
-#[cfg(target_os = "ios")]
-fn aliases() -> &'static BTreeMap<String, String> {
-   static TABLE: BTreeMap<String, String> = BTreeMap::new();
-   &TABLE
-}
-
 /// A manifest value as the host can draw it, or `None` when it breaks the
 /// pack rules.
 fn resolve(pack: &Path, value: &str) -> Option<String> {
@@ -507,7 +398,7 @@ pub fn swap_icons(ops: &mut [Op]) -> bool {
                      SHOWN_COUNT.fetch_add(1, Ordering::Relaxed);
                   }
                   if showing
-                     && let Some(icon) = icons.get(name)
+                     && let Some(icon) = icons.get(&phoenix_themes::icon_name(name))
                   {
                      *uri = icon.clone();
                      changed = true;

@@ -223,26 +223,7 @@ unsafe extern "C" fn load_detour(sret: *mut Loaded, path: *const u8, len: usize)
 /// `ic_mana_angle_brackets`.
 fn mana_icon(path: &str) -> Option<String> {
    let name = path.strip_prefix("icons/")?.strip_suffix(".svg")?;
-   Some(phoenix_name(name))
-}
-
-/// The Phoenix name of Mana icon `name` (PascalCase), `AngleBrackets` to
-/// `ic_mana_angle_brackets`.
-pub(crate) fn phoenix_name(name: &str) -> String {
-   let mut snake = String::new();
-   for (at, letter) in name.chars().enumerate() {
-      if letter == '-' {
-         snake.push('_');
-      } else if letter.is_ascii_uppercase() {
-         if at > 0 && !snake.ends_with('_') {
-            snake.push('_');
-         }
-         snake.push(letter.to_ascii_lowercase());
-      } else {
-         snake.push(letter);
-      }
-   }
-   format!("ic_mana_{snake}")
+   Some(phoenix_themes::icon_name(name))
 }
 
 /// The icon at `path` in a fresh `Vec` from Discord's allocator.

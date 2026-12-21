@@ -166,7 +166,7 @@ pub fn load(home: &Path) {
       for (key, value) in &manifest.icons {
          if let Some(icon) = resolve(path, value) {
             icons
-               .entry(phoenix_name(key))
+               .entry(phoenix_themes::icon_name(key))
                .or_insert_with(|| drawable(icon));
          }
       }
@@ -253,16 +253,6 @@ fn active_name(home: &Path) -> Option<String> {
    serde_json::from_slice::<Config>(&bytes).ok()?.active
 }
 
-/// The Phoenix name a pack key stands for: keys already named `ic_mana_*`,
-/// or a React Native name resolved the way `Svg::path` resolves it.
-fn phoenix_name(key: &str) -> String {
-   if key.starts_with("ic_mana_") {
-      key.to_owned()
-   } else {
-      crate::icons::phoenix_name(key)
-   }
-}
-
 /// The active pack's picture for Phoenix icon `name`, as SVG source.
 pub fn icon(name: &str) -> Option<Vec<u8>> {
    ICONS
@@ -342,7 +332,6 @@ mod tests {
    use super::{
       drawable,
       has_scheme,
-      phoenix_name,
       slug,
    };
 
@@ -363,13 +352,5 @@ mod tests {
       assert_eq!(slug("Solar Duotone"), "solar-duotone");
       assert_eq!(slug("  Mud's Pack!  "), "mud-s-pack");
       assert_eq!(slug("!!!"), "");
-   }
-
-   #[test]
-   fn react_native_names_resolve_like_svg_paths() {
-      assert_eq!(phoenix_name("AccessibilityIcon"), "ic_mana_accessibility_icon");
-      assert_eq!(phoenix_name("AngleBrackets"), "ic_mana_angle_brackets");
-      assert_eq!(phoenix_name("ChatPlus"), "ic_mana_chat_plus");
-      assert_eq!(phoenix_name("ic_mana_chat"), "ic_mana_chat");
    }
 }
