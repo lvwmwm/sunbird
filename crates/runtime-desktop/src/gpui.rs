@@ -710,6 +710,11 @@ enum Action {
    EditTheme(String),
    /// Opens a theme's `@param` settings.
    ThemeSettings(String),
+   ToggleIconPack(String),
+   /// Opens an icon pack's settings.
+   OpenIconPack(String),
+   /// Uninstalls an icon pack.
+   DeleteIconPack(String),
    OpenThemesFolder,
    OpenPluginsFolder,
    /// A native `Select`'s options, picked by index.
@@ -804,6 +809,7 @@ unsafe fn switch_callback(
          },
          Action::TogglePlugin(name) => phoenix_runtime::set_enabled(&name, on),
          Action::ToggleTheme(file) => themes::toggle(file, on),
+         Action::ToggleIconPack(folder) => themes::toggle_icon_pack(folder, on),
          Action::SetCatalogInstalled(_) => {
             UI_STATE
                .lock()
@@ -965,6 +971,8 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::DeleteTheme(file) => themes::confirm_delete(file),
          Action::EditTheme(file) => themes::edit(file),
          Action::ThemeSettings(file) => themes::open_settings(file),
+         Action::OpenIconPack(folder) => themes::open_icon_pack(folder),
+         Action::DeleteIconPack(folder) => themes::delete_icon_pack(folder),
          Action::OpenThemesFolder => themes::open_folder(),
          Action::OpenPluginsFolder => plugins::open_folder(),
          Action::InstallCatalog(name) => {
