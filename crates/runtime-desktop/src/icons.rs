@@ -192,13 +192,6 @@ unsafe extern "C" fn load_detour(sret: *mut Loaded, path: *const u8, len: usize)
       // SAFETY: the loader's path, `len` bytes of UTF-8.
       let bytes = unsafe { std::slice::from_raw_parts(path, len) };
       let text = std::str::from_utf8(bytes).ok();
-      if let Some(path) = text.filter(|path| path.starts_with(PREFIX))
-         && let Some(owned) = copy_icon(path)
-      {
-         // SAFETY: `sret` is the loader's result slot.
-         unsafe { sret.write(owned) };
-         return sret;
-      }
       // A pack icon, filed under [`icon_packs::PACK`] by `Svg::path`, after
       // the generation that keeps a switched pack's paths apart.
       if let Some(owned) = text
@@ -206,6 +199,13 @@ unsafe extern "C" fn load_detour(sret: *mut Loaded, path: *const u8, len: usize)
          .and_then(|rest| rest.split_once('/').map(|(_, name)| name))
          .and_then(icon_packs::icon)
          .and_then(|svg| copy_bytes(&svg))
+      {
+         // SAFETY: `sret` is the loader's result slot.
+         unsafe { sret.write(owned) };
+         return sret;
+      }
+      if let Some(path) = text.filter(|path| path.starts_with(PREFIX))
+         && let Some(owned) = copy_icon(path)
       {
          // SAFETY: `sret` is the loader's result slot.
          unsafe { sret.write(owned) };

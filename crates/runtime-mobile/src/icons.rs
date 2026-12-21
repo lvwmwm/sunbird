@@ -8,10 +8,7 @@ use std::{
       BTreeMap,
       HashMap,
    },
-   path::{
-      Path,
-      PathBuf,
-   },
+   path::Path,
    sync::{
       LazyLock,
       Mutex,
@@ -25,17 +22,17 @@ use std::{
    },
 };
 
+use phoenix_themes::icon_packs::{
+   self,
+   MAX_DATA,
+   Pack,
+};
 use phoenix_ui_mobile::{
    Op,
    Prop,
    encode,
 };
 use phoenix_wire::Value;
-
-/// Longest accepted `data:` icon value.
-const MAX_DATA: usize = 128 * 1024;
-const CONFIG: &str = "icons.json";
-const MANIFEST: &str = "manifest.json";
 
 /// The icons of the pack showing, by Phoenix icon name.
 static ICONS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
@@ -55,38 +52,6 @@ static SHOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
 static FLUSH: AtomicU64 = AtomicU64::new(0);
 /// The FLUSH value already sent.
 static FLUSHED: AtomicU64 = AtomicU64::new(0);
-
-#[derive(serde::Deserialize)]
-struct Manifest {
-   #[serde(default)]
-   name:        String,
-   #[serde(default)]
-   description: String,
-   #[serde(default)]
-   author:      String,
-   #[serde(default)]
-   version:     String,
-   #[serde(default)]
-   icons:       BTreeMap<String, String>,
-}
-
-#[derive(Default, serde::Deserialize, serde::Serialize)]
-struct Config {
-   active: Option<String>,
-}
-
-/// One installed pack.
-#[derive(Clone)]
-pub struct Pack {
-   pub folder:      String,
-   pub name:        String,
-   pub description: String,
-   pub author:      String,
-   pub version:     String,
-   pub icons:       usize,
-   /// One icon of the pack, as the card's picture.
-   pub preview:     Option<String>,
-}
 
 /// Whether an icon pack is showing.
 pub fn active() -> bool {
@@ -111,50 +76,11 @@ pub fn showing() -> Option<String> {
 
 /// Loads every pack, then the one `icons.json` names.
 pub fn load(home: &Path) {
-   let root = home.join("icon-packs");
-   let found = std::fs::read_dir(&root)
-      .into_iter()
-      .flatten()
-      .flatten()
-      .filter_map(|entry| {
-         let path = entry.path();
-         path.is_dir().then_some(path)
-      })
-      .collect::<Vec<PathBuf>>();
-   let mut packs = Vec::new();
-   let mut manifests = BTreeMap::new();
-   for path in found {
-      let Some(folder) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
-         continue;
-      };
-      let Ok(bytes) = std::fs::read(path.join(MANIFEST)) else {
-         continue;
-      };
-      let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
-         log::warn!("icons: {folder} has no readable {MANIFEST}");
-         continue;
-      };
-      packs.push(Pack {
-         folder:      folder.to_owned(),
-         name:        if manifest.name.is_empty() {
-            folder.to_owned()
-         } else {
-            manifest.name.clone()
-         },
-         description: manifest.description.clone(),
-         author:      manifest.author.clone(),
-         version:     manifest.version.clone(),
-         icons:       manifest.icons.len(),
-         preview:     manifest.icons.values().find_map(|value| resolve(&path, value)),
-      });
-      manifests.insert(folder.to_owned(), (path, manifest));
-   }
-   packs.sort_by(|a, b| a.folder.cmp(&b.folder));
-   *PACKS.lock().unwrap_or_else(PoisonError::into_inner) = packs;
-
-   let active = active_name(home).filter(|name| manifests.contains_key(name));
+   let found = icon_packs::find(home, |path, value| resolve(path, value));
+   *PACKS.lock().unwrap_or_else(PoisonError::into_inner) = found.packs;
+   let active = icon_packs::active(home).filter(|name| found.manifests.contains_key(name));
    let mut icons = BTreeMap::new();
-   if let Some((path, manifest)) = active.as_ref().and_then(|name| manifests.get(name)) {
+   if let Some((path, manifest)) = active.as_ref().and_then(|name| found.manifests.get(name)) {
       for (key, value) in &manifest.icons {
          if let Some(icon) = resolve(path, value) {
             icons
@@ -172,12 +98,7 @@ pub fn load(home: &Path) {
 
 /// Makes pack `folder` the showing one, or Discord's own icons for `None`.
 pub fn set_active(home: &Path, folder: Option<&str>) -> Result<(), String> {
-   let config = Config {
-      active: folder.map(str::to_owned),
-   };
-   let path = home.join(CONFIG);
-   let bytes = serde_json::to_vec(&config).map_err(|err| err.to_string())?;
-   std::fs::write(&path, bytes).map_err(|err| format!("Saving {}: {err}", path.display()))?;
+   icon_packs::set_active(home, folder)?;
    load(home);
    Ok(())
 }
@@ -185,24 +106,7 @@ pub fn set_active(home: &Path, folder: Option<&str>) -> Result<(), String> {
 /// Saves `manifest` as a pack named after it or `hint`, replacing that pack,
 /// and returns its name.
 pub fn install(home: &Path, hint: &str, manifest: &[u8]) -> Result<String, String> {
-   let parsed: Manifest =
-      serde_json::from_slice(manifest).map_err(|err| format!("Not an icon pack: {err}"))?;
-   if parsed.icons.is_empty() {
-      return Err("The icon pack has no icons".to_owned());
-   }
-   let name = if parsed.name.is_empty() {
-      hint.to_owned()
-   } else {
-      parsed.name
-   };
-   let folder = slug(&name);
-   if folder.is_empty() {
-      return Err("The icon pack needs a name".to_owned());
-   }
-   let dir = home.join("icon-packs").join(&folder);
-   std::fs::create_dir_all(&dir).map_err(|err| format!("Creating {}: {err}", dir.display()))?;
-   let path = dir.join(MANIFEST);
-   std::fs::write(&path, manifest).map_err(|err| format!("Saving {}: {err}", path.display()))?;
+   let name = icon_packs::install(home, hint, manifest)?;
    load(home);
    Ok(name)
 }
@@ -237,9 +141,8 @@ pub fn download(home: &Path, url: &str) -> Result<String, String> {
 
 /// Deletes pack `folder` and turns it off.
 pub fn remove(home: &Path, folder: &str) -> Result<(), String> {
-   let dir = home.join("icon-packs").join(folder);
-   std::fs::remove_dir_all(&dir).map_err(|err| format!("Removing {}: {err}", dir.display()))?;
-   if active_name(home).as_deref() == Some(folder) {
+   icon_packs::uninstall(home, folder)?;
+   if icon_packs::active(home).as_deref() == Some(folder) {
       set_active(home, None)?;
    } else {
       load(home);
@@ -282,34 +185,13 @@ pub fn flush() {
    }
 }
 
-/// A folder name from `name`: letters, digits and dashes.
-fn slug(name: &str) -> String {
-   let mut slug = String::new();
-   let mut dash = false;
-   for letter in name.chars() {
-      if letter.is_ascii_alphanumeric() {
-         slug.push(letter.to_ascii_lowercase());
-         dash = false;
-      } else if !dash && !slug.is_empty() {
-         slug.push('-');
-         dash = true;
-      }
-   }
-   slug.trim_end_matches('-').to_owned()
-}
-
-fn active_name(home: &Path) -> Option<String> {
-   let bytes = std::fs::read(home.join(CONFIG)).ok()?;
-   serde_json::from_slice::<Config>(&bytes).ok()?.active
-}
-
 /// A manifest value as the host can draw it, or `None` when it breaks the
 /// pack rules.
 fn resolve(pack: &Path, value: &str) -> Option<String> {
    if value.starts_with("data:") {
       return (value.len() <= MAX_DATA).then(|| value.to_owned());
    }
-   if value.is_empty() || value.starts_with('/') || has_scheme(value) {
+   if value.is_empty() || value.starts_with('/') || icon_packs::has_scheme(value) {
       return None;
    }
    let path = pack.join(value);
@@ -340,15 +222,6 @@ fn resolve(pack: &Path, value: &str) -> Option<String> {
       }
       Some(file_uri(&path))
    }
-}
-
-fn has_scheme(value: &str) -> bool {
-   value.find(':').is_some_and(|at| {
-      at > 0
-         && value[..at]
-            .chars()
-            .all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '+' | '-' | '.'))
-   })
 }
 
 /// `path` as a file URI, percent-encoding what a URL cannot hold.

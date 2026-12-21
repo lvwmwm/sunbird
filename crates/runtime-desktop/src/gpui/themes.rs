@@ -263,8 +263,14 @@ const TRASH_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0
                          d=\"M9 2 H15 V4 H20 V6 H4 V4 H9Z M5.5 7.5 H18.5 L17.4 20.2 A2 2 0 0 1 \
                          15.4 22 H8.6 A2 2 0 0 1 6.6 20.2Z\"/></svg>";
 
-/// Asks before deleting `file`: only importing it again brings it back.
-pub(super) fn confirm_delete(file: String) {
+/// Asks before deleting something, with `text` and a `label` button that
+/// closes the page and then runs `delete`.
+fn confirm(
+   title: String,
+   text: &'static str,
+   label: &'static str,
+   on_delete: impl Fn() + Send + Sync + 'static,
+) {
    use crate::modal::{
       ModalButton,
       ModalSection,
@@ -274,15 +280,14 @@ pub(super) fn confirm_delete(file: String) {
    let page_id = Arc::new(OnceLock::<u64>::new());
    let close_id = Arc::clone(&page_id);
    let id = crate::modal::open_page(PageModalSpec {
-      title:    format!("Delete {file}?"),
+      title,
       sections: vec![
          ModalSection::Text {
             title: None,
-            text:  "The file is removed from the themes folder. Import it again to get it back."
-               .to_owned(),
+            text:  text.to_owned(),
          },
          ModalSection::Footer(vec![ModalButton {
-            label:    "Delete".to_owned(),
+            label:    label.to_owned(),
             icon:     None,
             size:     None,
             danger:   true,
@@ -291,13 +296,24 @@ pub(super) fn confirm_delete(file: String) {
                if let Some(&id) = close_id.get() {
                   crate::modal::close_page(id);
                }
-               delete(file.clone());
+               on_delete();
             }),
          }]),
       ],
       frames:   Vec::new(),
    });
    let _ = page_id.set(id);
+}
+
+/// Asks before deleting `file`: only importing it again brings it back.
+pub(super) fn confirm_delete(file: String) {
+   let deleted = file.clone();
+   confirm(
+      format!("Delete {file}?"),
+      "The file is removed from the themes folder. Import it again to get it back.",
+      "Delete",
+      move || delete(deleted.clone()),
+   );
 }
 
 /// The theme watcher applies what the editor saves to the theme in effect.
@@ -1017,7 +1033,7 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
 
 /// A pack's preview icon, name, settings and switch on one line, its
 /// description under them.
-fn pack_card(b: &Builder, pack: &icon_packs::Pack, active: Option<&str>) -> RawDiv {
+fn pack_card(b: &Builder, pack: &phoenix_themes::icon_packs::Pack, active: Option<&str>) -> RawDiv {
    let mut head = b.h_row(8.0, false);
    if let Some(preview) = pack.preview.as_deref()
       && let Some(path) = crate::icons::register(preview)
@@ -1159,40 +1175,13 @@ pub(super) fn open_icon_pack(folder: String) {
 
 /// Asks before uninstalling `folder`: importing it again brings it back.
 pub(super) fn confirm_delete_icon_pack(folder: String) {
-   use crate::modal::{
-      ModalButton,
-      ModalSection,
-      PageModalSpec,
-   };
-
-   let page_id = Arc::new(OnceLock::<u64>::new());
-   let close_id = Arc::clone(&page_id);
    let deleted = folder.clone();
-   let id = crate::modal::open_page(PageModalSpec {
-      title:    format!("Delete icon pack {folder}?"),
-      sections: vec![
-         ModalSection::Text {
-            title: None,
-            text:  "The pack is removed from the icon-packs folder. Import it again to get it back."
-               .to_owned(),
-         },
-         ModalSection::Footer(vec![ModalButton {
-            label:    "Delete".to_owned(),
-            icon:     None,
-            size:     None,
-            danger:   true,
-            primary:  false,
-            on_press: Arc::new(move || {
-               if let Some(&id) = close_id.get() {
-                  crate::modal::close_page(id);
-               }
-               delete_icon_pack(deleted.clone());
-            }),
-         }]),
-      ],
-      frames:   Vec::new(),
-   });
-   let _ = page_id.set(id);
+   confirm(
+      format!("Delete icon pack {folder}?"),
+      "The pack is removed from the icon-packs folder. Import it again to get it back.",
+      "Delete",
+      move || delete_icon_pack(deleted.clone()),
+   );
 }
 
 /// Deletes pack `folder`, off the UI thread.

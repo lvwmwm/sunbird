@@ -5,12 +5,9 @@
 /// becomes snake case under that prefix, and a trailing `_icon` is dropped,
 /// since phones and desktop spell the same icon with and without it.
 pub fn icon_name(name: &str) -> String {
-   let mut snake = if name.starts_with("ic_mana_") {
-      String::new()
-   } else {
-      "ic_mana_".to_owned()
-   };
-   for (at, letter) in name.chars().enumerate() {
+   let rest = name.strip_prefix("ic_mana_").unwrap_or(name);
+   let mut snake = String::new();
+   for (at, letter) in rest.chars().enumerate() {
       if letter == '-' {
          snake.push('_');
       } else if letter.is_ascii_uppercase() {
@@ -22,9 +19,10 @@ pub fn icon_name(name: &str) -> String {
          snake.push(letter);
       }
    }
-   match snake.strip_suffix("_icon") {
+   let full = format!("ic_mana_{snake}");
+   match full.strip_suffix("_icon") {
       Some(base) if !base.ends_with('_') => base.to_owned(),
-      _ => snake,
+      _ => full,
    }
 }
 

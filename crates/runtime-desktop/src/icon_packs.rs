@@ -25,47 +25,17 @@ use base64::{
    Engine,
    engine::general_purpose::STANDARD,
 };
+use phoenix_themes::icon_packs::{
+   self as shared,
+   MAX_DATA,
+   Pack,
+   has_scheme,
+};
 
-/// Longest accepted icon, as on phones.
-const MAX_DATA: usize = 128 * 1024;
-const CONFIG: &str = "icons.json";
-const MANIFEST: &str = "manifest.json";
 /// Prefix of the asset paths that draw pack icons.
 pub const PACK: &str = "sunbird/icons/pack/";
 /// The size an embedded picture is drawn at, in points.
 const SIZE: f64 = 24.0;
-
-#[derive(serde::Deserialize)]
-struct Manifest {
-   #[serde(default)]
-   name:        String,
-   #[serde(default)]
-   description: String,
-   #[serde(default)]
-   author:      String,
-   #[serde(default)]
-   version:     String,
-   #[serde(default)]
-   icons:       BTreeMap<String, String>,
-}
-
-#[derive(Default, serde::Deserialize, serde::Serialize)]
-struct Config {
-   active: Option<String>,
-}
-
-/// One installed pack, as the settings page lists it.
-#[derive(Clone)]
-pub struct Pack {
-   pub folder:      String,
-   pub name:        String,
-   pub description: String,
-   pub author:      String,
-   pub version:     String,
-   pub icons:       usize,
-   /// One icon of the pack, as the card's picture.
-   pub preview:     Option<String>,
-}
 
 /// The pack showing, by Phoenix icon name, as SVG source ready to draw.
 static ICONS: LazyLock<RwLock<BTreeMap<String, Vec<u8>>>> =
@@ -115,54 +85,14 @@ pub fn showing() -> Option<String> {
 /// Loads every pack, then the one `icons.json` names.
 pub fn load(home: &Path) {
    let _ = HOME.set(home.to_path_buf());
-   let root = home.join("icon-packs");
-   let found = std::fs::read_dir(&root)
-      .into_iter()
-      .flatten()
-      .flatten()
-      .filter_map(|entry| {
-         let path = entry.path();
-         path.is_dir().then_some(path)
-      })
-      .collect::<Vec<PathBuf>>();
-   let mut packs = Vec::new();
-   let mut manifests = BTreeMap::new();
-   for path in found {
-      let Some(folder) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
-         continue;
-      };
-      let Ok(bytes) = std::fs::read(path.join(MANIFEST)) else {
-         continue;
-      };
-      let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
-         log::warn!("icon packs: {folder} has no readable {MANIFEST}");
-         continue;
-      };
-      packs.push(Pack {
-         folder:      folder.to_owned(),
-         name:        if manifest.name.is_empty() {
-            folder.to_owned()
-         } else {
-            manifest.name.clone()
-         },
-         description: manifest.description.clone(),
-         author:      manifest.author.clone(),
-         version:     manifest.version.clone(),
-         icons:       manifest.icons.len(),
-         preview:     manifest
-            .icons
-            .values()
-            .find_map(|value| resolve(&path, value))
-            .and_then(|bytes| String::from_utf8(drawable(bytes)).ok()),
-      });
-      manifests.insert(folder.to_owned(), (path, manifest));
-   }
-   packs.sort_by(|a, b| a.folder.cmp(&b.folder));
-   *PACKS.lock().unwrap_or_else(PoisonError::into_inner) = packs;
+   let found = shared::find(home, |path, value| {
+      resolve(path, value).and_then(|bytes| String::from_utf8(drawable(bytes)).ok())
+   });
+   *PACKS.lock().unwrap_or_else(PoisonError::into_inner) = found.packs;
 
-   let active = active_name(home).filter(|name| manifests.contains_key(name));
+   let active = shared::active(home).filter(|name| found.manifests.contains_key(name));
    let mut icons = BTreeMap::new();
-   if let Some((path, manifest)) = active.as_ref().and_then(|name| manifests.get(name)) {
+   if let Some((path, manifest)) = active.as_ref().and_then(|name| found.manifests.get(name)) {
       for (key, value) in &manifest.icons {
          if let Some(icon) = resolve(path, value) {
             icons
@@ -183,12 +113,7 @@ pub fn load(home: &Path) {
 /// Makes pack `folder` the showing one, or Discord's own icons for `None`.
 pub fn set_active(folder: Option<&str>) -> Result<(), String> {
    let home = home()?;
-   let config = Config {
-      active: folder.map(str::to_owned),
-   };
-   let path = home.join(CONFIG);
-   let bytes = serde_json::to_vec(&config).map_err(|err| err.to_string())?;
-   std::fs::write(&path, bytes).map_err(|err| format!("Saving {}: {err}", path.display()))?;
+   shared::set_active(home, folder)?;
    load(home);
    Ok(())
 }
@@ -197,24 +122,7 @@ pub fn set_active(folder: Option<&str>) -> Result<(), String> {
 /// and returns its name.
 pub fn install(hint: &str, manifest: &[u8]) -> Result<String, String> {
    let home = home()?;
-   let parsed: Manifest =
-      serde_json::from_slice(manifest).map_err(|err| format!("Not an icon pack: {err}"))?;
-   if parsed.icons.is_empty() {
-      return Err("The icon pack has no icons".to_owned());
-   }
-   let name = if parsed.name.is_empty() {
-      hint.to_owned()
-   } else {
-      parsed.name
-   };
-   let folder = slug(&name);
-   if folder.is_empty() {
-      return Err("The icon pack needs a name".to_owned());
-   }
-   let dir = home.join("icon-packs").join(&folder);
-   std::fs::create_dir_all(&dir).map_err(|err| format!("Creating {}: {err}", dir.display()))?;
-   let path = dir.join(MANIFEST);
-   std::fs::write(&path, manifest).map_err(|err| format!("Saving {}: {err}", path.display()))?;
+   let name = shared::install(home, hint, manifest)?;
    load(home);
    Ok(name)
 }
@@ -222,35 +130,13 @@ pub fn install(hint: &str, manifest: &[u8]) -> Result<String, String> {
 /// Deletes pack `folder` and turns it off.
 pub fn remove(folder: &str) -> Result<(), String> {
    let home = home()?;
-   let dir = home.join("icon-packs").join(folder);
-   std::fs::remove_dir_all(&dir).map_err(|err| format!("Removing {}: {err}", dir.display()))?;
-   if active_name(home).as_deref() == Some(folder) {
+   shared::uninstall(home, folder)?;
+   if shared::active(home).as_deref() == Some(folder) {
       set_active(None)?;
    } else {
       load(home);
    }
    Ok(())
-}
-
-/// A folder name from `name`: letters, digits and dashes.
-fn slug(name: &str) -> String {
-   let mut slug = String::new();
-   let mut dash = false;
-   for letter in name.chars() {
-      if letter.is_ascii_alphanumeric() {
-         slug.push(letter.to_ascii_lowercase());
-         dash = false;
-      } else if !dash && !slug.is_empty() {
-         slug.push('-');
-         dash = true;
-      }
-   }
-   slug.trim_end_matches('-').to_owned()
-}
-
-fn active_name(home: &Path) -> Option<String> {
-   let bytes = std::fs::read(home.join(CONFIG)).ok()?;
-   serde_json::from_slice::<Config>(&bytes).ok()?.active
 }
 
 /// The active pack's picture for Phoenix icon `name`, as SVG source.
@@ -318,22 +204,9 @@ fn resolve(pack: &Path, value: &str) -> Option<Vec<u8>> {
    std::fs::read(pack.join(value)).ok()
 }
 
-fn has_scheme(value: &str) -> bool {
-   value.find(':').is_some_and(|at| {
-      at > 0
-         && value[..at]
-            .chars()
-            .all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '+' | '-' | '.'))
-   })
-}
-
 #[cfg(test)]
 mod tests {
-   use super::{
-      drawable,
-      has_scheme,
-      slug,
-   };
+   use super::drawable;
 
    #[test]
    fn a_picture_is_embedded_and_svg_is_kept() {
@@ -343,8 +216,6 @@ mod tests {
       let wrapped = String::from_utf8(drawable(png)).unwrap();
       assert!(wrapped.contains("image/png;base64,"));
       assert!(wrapped.starts_with("<svg"));
-      assert!(has_scheme("https://x"));
-      assert!(!has_scheme("icons/x.png"));
    }
 
    #[test]
