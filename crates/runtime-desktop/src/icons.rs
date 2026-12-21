@@ -252,9 +252,11 @@ unsafe extern "C" fn load_detour(sret: *mut Loaded, path: *const u8, len: usize)
          unsafe { sret.write(owned) };
          return sret;
       }
-      // A pack icon, filed under [`icon_packs::PACK`] by `Svg::path`.
+      // A pack icon, filed under [`icon_packs::PACK`] by `Svg::path`, after
+      // the generation that keeps a switched pack's paths apart.
       if let Some(owned) = text
          .and_then(|path| path.strip_prefix(icon_packs::PACK))
+         .and_then(|rest| rest.split_once('/').map(|(_, name)| name))
          .and_then(icon_packs::icon)
          .and_then(|svg| copy_bytes(&svg))
       {
@@ -274,6 +276,12 @@ unsafe extern "C" fn load_detour(sret: *mut Loaded, path: *const u8, len: usize)
 /// `ic_mana_angle_brackets`.
 fn mana_icon(path: &str) -> Option<String> {
    let name = path.strip_prefix("icons/")?.strip_suffix(".svg")?;
+   Some(phoenix_name(name))
+}
+
+/// The Phoenix name of Mana icon `name` (PascalCase), `AngleBrackets` to
+/// `ic_mana_angle_brackets`.
+pub(crate) fn phoenix_name(name: &str) -> String {
    let mut snake = String::new();
    for (at, letter) in name.chars().enumerate() {
       if letter == '-' {
@@ -287,7 +295,7 @@ fn mana_icon(path: &str) -> Option<String> {
          snake.push(letter);
       }
    }
-   Some(format!("ic_mana_{snake}"))
+   format!("ic_mana_{snake}")
 }
 
 /// The icon at `path` in a fresh `Vec` from Discord's allocator.
