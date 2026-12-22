@@ -1,0 +1,29 @@
+name: ios-shim
+# Fork-only: builds the tiny dylib that loads Sunbird into a jailbroken
+# Discord from the app's sandbox, so Discord updates keep it.
+on:
+  push:
+    branches:
+      - ios-shim-ci
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shim:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib \
+            -miphoneos-version-min=16.0 \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -o libsunbirdshim.dylib .github/ios-shim/shim.c
+          codesign --force --sign - libsunbirdshim.dylib
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libsunbirdshim
+          path: libsunbirdshim.dylib
+          if-no-files-found: error
