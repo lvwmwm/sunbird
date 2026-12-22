@@ -69,6 +69,7 @@ mod gpui_theme;
 mod headers;
 mod health;
 mod holds;
+mod hosted_icon;
 mod icon_packs;
 mod icons;
 mod idle_timeout;
@@ -622,6 +623,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(x86_desktop)]
    feature("favorite_media", || favorite_media::install(&image, &ix));
    feature("icons", || icons::install(&image, &ix));
+   feature("hosted_icon", || hosted_icon::install(&image));
    feature("composer", || composer::install(&image, &ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
    feature("gif_picker", || gif_picker::install(&image, &ix));
