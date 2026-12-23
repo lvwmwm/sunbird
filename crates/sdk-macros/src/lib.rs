@@ -55,6 +55,7 @@ enum Grant {
    Native,
    GatewaySend,
    GlobalShortcuts,
+   Ops,
 }
 
 impl Grant {
@@ -70,11 +71,12 @@ impl Grant {
          "native" => Ok(Self::Native),
          "gateway_send" => Ok(Self::GatewaySend),
          "global_shortcuts" => Ok(Self::GlobalShortcuts),
+         "ops" => Ok(Self::Ops),
          _ => {
             Err(syn::Error::new(
                ident.span(),
                "not a grant: gateway, rewrite, discord_read, discord_write, http, files, \
-                messages, native, gateway_send, global_shortcuts",
+                messages, native, gateway_send, global_shortcuts, ops",
             ))
          },
       }
@@ -92,6 +94,7 @@ impl Grant {
          Self::Native => "with-native",
          Self::GatewaySend => "with-gateway-send",
          Self::GlobalShortcuts => "with-global-shortcuts",
+         Self::Ops => "with-ops",
       }
    }
 }
@@ -285,6 +288,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    let write = has(|grant| matches!(grant, Grant::DiscordWrite));
    let messages = has(|grant| matches!(grant, Grant::Messages));
    let gateway_send = has(|grant| matches!(grant, Grant::GatewaySend));
+   let ops = has(|grant| matches!(grant, Grant::Ops));
 
    let handlers = quote!(exports::sunbird::plugin);
    let imports = quote!(sunbird::plugin);
@@ -818,6 +822,24 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
                      return;
                   };
                   <#ty as Plugin>::gateway_event(tag, payload).await;
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "ops-handler",
+         grant:   Some(("ops", ops)),
+         methods: &["ops"],
+         items:   quote! {
+            /// Rewrites one UI-op batch before the host applies it, or keeps it.
+            fn ops(_batch: Vec<u8>) -> Option<Vec<u8>> {
+               None
+            }
+         },
+         forward: quote! {
+            impl #handlers::ops_handler::Guest for SunbirdExports {
+               fn on_ops(batch: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+                  Ok(<#ty as Plugin>::ops(batch))
                }
             }
          },

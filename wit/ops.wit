@@ -1,0 +1,14 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `ops` grant.
+interface ops {
+   /// Keeps the grant in the component's imports for a plugin that only
+   /// exports the handler.
+   require-grant: func();
+}
+
+interface ops-handler {
+   /// Rewrites one UI-op batch before the host applies it: the batch as the
+   /// guest encoded it, version byte included. Returning none keeps it.
+   on-ops: func(batch: list<u8>) -> result<option<list<u8>>, string>;
+}

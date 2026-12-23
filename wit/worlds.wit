@@ -58,6 +58,10 @@ world with-messages {
    import messages;
 }
 
+world with-ops {
+   import ops;
+}
+
 world with-native {
    import native;
 }
