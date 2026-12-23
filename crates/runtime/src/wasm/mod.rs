@@ -480,7 +480,7 @@ pub fn rewrite_ops(batch: &[u8]) -> Option<Vec<u8>> {
             return Ok(None);
          };
          handler
-            .call_on_ops(accessor, batch)
+            .call_on_ops(accessor, batch.to_vec())
             .await
             .map(|answer| answer.ok().flatten())
       }) {
