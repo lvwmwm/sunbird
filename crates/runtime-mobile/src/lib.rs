@@ -22,6 +22,7 @@ mod js;
 #[cfg(target_os = "android")] mod jvm;
 #[cfg(target_os = "android")] mod loader;
 #[cfg(any(target_os = "android", target_os = "ios"))] mod located;
+mod ops;
 mod patches;
 mod picker;
 mod settings;

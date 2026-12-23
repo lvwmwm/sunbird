@@ -208,6 +208,18 @@ fn ops(batch: &[u8]) -> (Action, MutexGuard<'static, ()>) {
          }
       }
    }
+   let bytes = match &action {
+      Action::Drop => return (action, guard),
+      Action::Pass => batch,
+      Action::Replace(bytes) => bytes.as_slice(),
+   };
+   // The plugin pass runs off this thread, so a slow plugin loses its rewrite
+   // instead of holding the UI lock.
+   if crate::ops::enabled()
+      && let Some(rewritten) = crate::ops::rewrite_within(bytes)
+   {
+      return (Action::Replace(rewritten), guard);
+   }
    (action, guard)
 }
 
