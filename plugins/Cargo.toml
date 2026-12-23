@@ -56,6 +56,7 @@ members  = [
   "no-profile-themes",
   "no-reply-mention",
   "notification-volume",
+  "ops-test",
   "pin-dms",
   "preview-message",
   "questify",
