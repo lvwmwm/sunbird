@@ -282,6 +282,7 @@ pub struct Exports {
    edited:        Option<handlers::edited_handler::Guest>,
    gateway:       Option<handlers::gateway_handler::Guest>,
    rewrite:       Option<handlers::rewrite_handler::Guest>,
+   ops:           Option<handlers::ops_handler::Guest>,
    discord:       Option<handlers::discord_handler::Guest>,
    discord_write: Option<handlers::discord_write_handler::Guest>,
    messages:      Option<handlers::messages_handler::Guest>,
@@ -323,6 +324,7 @@ impl Exports {
          edited:        optional!(edited_handler),
          gateway:       optional!(gateway_handler),
          rewrite:       optional!(rewrite_handler),
+         ops:           optional!(ops_handler),
          discord:       optional!(discord_handler),
          discord_write: optional!(discord_write_handler),
          messages:      optional!(messages_handler),
@@ -448,6 +450,45 @@ pub struct Host {
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
+
+/// Plugins exporting the ops handler, for the batch rewriter to reach.
+static OPS: Mutex<Vec<Weak<Session>>> = Mutex::new(Vec::new());
+
+/// Records `session` as one that rewrites op batches.
+fn add_ops(session: Weak<Session>) {
+   lock(&OPS).push(session);
+}
+
+/// Whether any plugin rewrites op batches.
+#[must_use]
+pub fn has_ops() -> bool {
+   !lock(&OPS).is_empty()
+}
+
+/// Runs every plugin's ops handler on `batch`, the last answer winning. The
+/// caller bounds how long this may take.
+#[must_use]
+pub fn rewrite_ops(batch: &[u8]) -> Option<Vec<u8>> {
+   let sessions = lock(&OPS).clone();
+   let mut rewritten = None;
+   for session in sessions {
+      let Some(session) = session.upgrade() else {
+         continue;
+      };
+      if let Some(Some(bytes)) = session.blocking(async |accessor, exports| {
+         let Some(handler) = exports.ops.as_ref() else {
+            return Ok(None);
+         };
+         handler
+            .call_on_ops(accessor, batch)
+            .await
+            .map(|answer| answer.ok().flatten())
+      }) {
+         rewritten = Some(bytes);
+      }
+   }
+   rewritten
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
    mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -932,7 +973,11 @@ impl Host {
          }
          store.data_mut().gif_handler = instance.gif.is_some();
          store.data_mut().voice_handler = instance.voice.is_some();
+         let rewrites = instance.ops.is_some();
          session.start(Live { store, instance });
+         if rewrites {
+            add_ops(Arc::downgrade(&session));
+         }
          *state = Lifecycle::Running {
             session: Arc::clone(&session),
             traps,

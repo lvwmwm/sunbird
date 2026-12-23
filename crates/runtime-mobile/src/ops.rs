@@ -11,10 +11,6 @@
 use std::{
    sync::{
       OnceLock,
-      atomic::{
-         AtomicBool,
-         Ordering,
-      },
       mpsc::{
          RecvTimeoutError,
          Sender,
@@ -27,13 +23,9 @@ use std::{
 /// How long one batch waits for its rewrite.
 pub const TIMEOUT: Duration = Duration::from_millis(2);
 
-/// Whether an ops plugin is loaded, set when one starts, so batches skip the
-/// handoff otherwise.
-static ENABLED: AtomicBool = AtomicBool::new(false);
-
 /// Whether a plugin rewriting pass is loaded.
 pub fn enabled() -> bool {
-   ENABLED.load(Ordering::Relaxed)
+   phoenix_runtime::wasm::has_ops()
 }
 
 /// One batch and where its rewrite goes back.
@@ -57,10 +49,9 @@ fn serve(receiver: std::sync::mpsc::Receiver<Job>, rewrite: impl Fn(&[u8]) -> Op
    }
 }
 
-/// The rewrite itself: the ops plugin's answer, or none to keep the batch.
+/// The rewrite itself: the plugins' answer, or none to keep the batch.
 fn rewrite(batch: &[u8]) -> Option<Vec<u8>> {
-   let _ = batch;
-   None
+   phoenix_runtime::wasm::rewrite_ops(batch)
 }
 
 /// `batch` as the worker rewrote it, or none when it changed nothing or took
