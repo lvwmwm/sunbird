@@ -5,7 +5,6 @@ use sunbird::plugin::log::{
    Level,
    write,
 };
-use sunbird_sdk::Plugin;
 
 struct OpsTest;
 
