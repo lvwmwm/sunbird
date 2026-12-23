@@ -12,6 +12,7 @@ struct OpsTest;
    grants: [ops],
    description: "Logs every UI-op batch the client applies",
    version: "0.1.0",
+   author: "lvwmwm",
 )]
 impl Plugin for OpsTest {
    fn ops(batch: Vec<u8>) -> Option<Vec<u8>> {
