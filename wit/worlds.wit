@@ -99,6 +99,7 @@ world plugin {
    export option-suggestions-handler;
    export gateway-handler;
    export rewrite-handler;
+   export ops-handler;
    export discord-handler;
    export discord-write-handler;
    export messages-handler;
