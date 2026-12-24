@@ -57,6 +57,8 @@ pub enum Permission {
    Files,
    /// Reading and rewriting message and composer text.
    Messages,
+   /// Reading and rewriting the client's UI-op batches.
+   Ops,
    /// Shortcuts pressed in any app, and recording one, which takes the next key
    /// pressed anywhere.
    GlobalShortcuts,
@@ -79,6 +81,7 @@ impl Permission {
          Self::Http => "Web requests",
          Self::Files => "Save files",
          Self::Messages => "Messages",
+         Self::Ops => "UI ops",
          Self::GlobalShortcuts => "Global shortcuts",
          Self::Hooks => "Hooks",
          Self::Native => "Native code",
@@ -96,6 +99,7 @@ impl Permission {
          Self::Http => "any host",
          Self::Files => "write new files in Sunbird's exports folder",
          Self::Messages => "read and rewrite",
+         Self::Ops => "rewrite UI op batches",
          Self::GlobalShortcuts => "keys pressed in any app",
          Self::Hooks => "full access",
          Self::Native => "runs its own code, unchecked",
@@ -114,6 +118,7 @@ impl fmt::Display for Permission {
          Self::Http => "http",
          Self::Files => "files",
          Self::Messages => "messages",
+         Self::Ops => "ops",
          Self::GlobalShortcuts => "global-shortcuts",
          Self::Hooks => "hooks",
          Self::Native => "native",
@@ -134,6 +139,7 @@ impl FromStr for Permission {
          "http" => Ok(Self::Http),
          "files" => Ok(Self::Files),
          "messages" => Ok(Self::Messages),
+         "ops" => Ok(Self::Ops),
          "global-shortcuts" => Ok(Self::GlobalShortcuts),
          "hooks" => Ok(Self::Hooks),
          "native" => Ok(Self::Native),
@@ -643,6 +649,7 @@ mod tests {
          Permission::Files,
          Permission::GlobalShortcuts,
          Permission::Native,
+         Permission::Ops,
       ] {
          assert!(!hooks.allows(grant));
          let updated = format!("// @permissions hooks {grant}").parse().unwrap();
