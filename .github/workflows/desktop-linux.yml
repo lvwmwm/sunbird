@@ -1,0 +1,44 @@
+name: desktop-linux
+# Fork-only: builds the Linux desktop loader, `libphoenix.so`, so testing a
+# desktop change doesn't wait on this machine's rustc.
+on:
+  push:
+    branches:
+      - desktop-icons-ci
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: desktop-linux-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  loader:
+    # 24.04 so the loader needs no newer glibc than the dev machine's 2.39.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: nix develop --command cargo build --release -p phoenix-loader
+      - name: Plugins
+        run: nix develop --command cargo run --release -p plugin-pack -- --dev plugins/ops-test --out target/ops
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ops-test-plugin
+          path: target/ops/ops-test.wasm
+          if-no-files-found: error
+      - name: Android target
+        run: |
+          nix develop --command sh -c '
+            env "BINDGEN_EXTRA_CLANG_ARGS_aarch64-linux-android=--target=aarch64-linux-android28 --sysroot=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot" \
+              cargo ndk -t arm64-v8a -P 28 clippy --release -p phoenix-loader
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libphoenix-linux
+          path: target/release/libphoenix.so
+          if-no-files-found: error
