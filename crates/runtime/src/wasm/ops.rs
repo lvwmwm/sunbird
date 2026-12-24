@@ -93,17 +93,17 @@ fn props_wire(props: Vec<ops::Prop>) -> Result<Vec<(Prop, WireValue)>, String> {
 fn op_wit(op: &Op) -> ops::Op {
    match op {
       Op::Create { id, kind, props } => {
-         ops::Op::Create(*id, kind.as_str().to_owned(), props_wit(props))
+         ops::Op::Create((*id, kind.as_str().to_owned(), props_wit(props)))
       },
-      Op::Update { id, props } => ops::Op::Update(*id, props_wit(props)),
-      Op::Children { id, ids } => ops::Op::Children(*id, ids.clone()),
+      Op::Update { id, props } => ops::Op::Update((*id, props_wit(props))),
+      Op::Children { id, ids } => ops::Op::Children((*id, ids.clone())),
       Op::Delete { ids } => ops::Op::Delete(ids.clone()),
       Op::Root { id } => ops::Op::Root(*id),
       Op::Focus { id } => ops::Op::Focus(*id),
-      Op::ScrollTo { id, value } => ops::Op::ScrollTo(*id, value_wit(value)),
+      Op::ScrollTo { id, value } => ops::Op::ScrollTo((*id, value_wit(value))),
       Op::RequestFrame => ops::Op::RequestFrame,
       Op::Motion { words } => ops::Op::Motion(words.clone()),
-      Op::ChildEdits { id, edits } => ops::Op::ChildEdits(
+      Op::ChildEdits { id, edits } => ops::Op::ChildEdits((
          *id,
          edits
             .iter()
@@ -113,32 +113,32 @@ fn op_wit(op: &Op) -> ops::Op {
                ins:  edit.ins.clone(),
             })
             .collect(),
-      ),
+      )),
    }
 }
 
 fn op_wire(op: ops::Op) -> Result<Op, String> {
    match op {
-      ops::Op::Create(id, kind, props) => Ok(Op::Create {
+      ops::Op::Create((id, kind, props)) => Ok(Op::Create {
          id,
          kind:  ViewKind::from(kind),
          props: props_wire(props)?,
       }),
-      ops::Op::Update(id, props) => Ok(Op::Update {
+      ops::Op::Update((id, props)) => Ok(Op::Update {
          id,
          props: props_wire(props)?,
       }),
-      ops::Op::Children(id, ids) => Ok(Op::Children { id, ids }),
+      ops::Op::Children((id, ids)) => Ok(Op::Children { id, ids }),
       ops::Op::Delete(ids) => Ok(Op::Delete { ids }),
       ops::Op::Root(id) => Ok(Op::Root { id }),
       ops::Op::Focus(id) => Ok(Op::Focus { id }),
-      ops::Op::ScrollTo(id, value) => Ok(Op::ScrollTo {
+      ops::Op::ScrollTo((id, value)) => Ok(Op::ScrollTo {
          id,
          value: value_wire(&value)?,
       }),
       ops::Op::RequestFrame => Ok(Op::RequestFrame),
       ops::Op::Motion(words) => Ok(Op::Motion { words }),
-      ops::Op::ChildEdits(id, edits) => Ok(Op::ChildEdits {
+      ops::Op::ChildEdits((id, edits)) => Ok(Op::ChildEdits {
          id,
          edits: edits
             .into_iter()

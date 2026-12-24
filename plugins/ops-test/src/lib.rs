@@ -89,7 +89,7 @@ impl Plugin for OpsTest {
       let mut changed = false;
       for op in &mut ops {
          let props = match op {
-            Op::Create(_, _, props) | Op::Update(_, props) => props,
+            Op::Create((_, _, props)) | Op::Update((_, props)) => props,
             _ => continue,
          };
          for prop in props.iter_mut() {

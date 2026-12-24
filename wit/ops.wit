@@ -19,16 +19,16 @@ interface ops {
    }
 
    variant op {
-      create(s32, string, list<prop>),
-      update(s32, list<prop>),
-      children(s32, list<s32>),
+      create(tuple<s32, string, list<prop>>),
+      update(tuple<s32, list<prop>>),
+      children(tuple<s32, list<s32>>),
       delete(list<s32>),
       root(s32),
       focus(option<s32>),
-      scroll-to(s32, list<u8>),
+      scroll-to(tuple<s32, list<u8>>),
       request-frame,
       motion(list<s32>),
-      child-edits(s32, list<child-edit>),
+      child-edits(tuple<s32, list<child-edit>>),
    }
 
    /// Decodes one UI-op batch, version byte included, into ops whose prop
