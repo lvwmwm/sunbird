@@ -53,12 +53,12 @@ impl Keys {
       Some(Self {
          scalar: SCALAR
             .iter()
-            .map(|name| prop_key((*name).to_owned()))
+            .map(|name| prop_key(name))
             .collect::<Option<Vec<_>>>()?,
-         spans: prop_key("spans".to_owned())?,
-         value_spans: prop_key("valueSpans".to_owned())?,
-         color: prop_key("color".to_owned())?,
-         bg: prop_key("bg".to_owned())?,
+         spans: prop_key("spans")?,
+         value_spans: prop_key("valueSpans")?,
+         color: prop_key("color")?,
+         bg: prop_key("bg")?,
       })
    }
 }
