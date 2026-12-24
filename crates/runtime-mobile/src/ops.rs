@@ -12,7 +12,6 @@ use std::{
    sync::{
       OnceLock,
       mpsc::{
-         RecvTimeoutError,
          Sender,
          channel,
       },
@@ -88,10 +87,7 @@ fn validate(batch: &[u8], rewritten: &[u8]) -> Option<Vec<u8>> {
 pub fn rewrite_within(batch: &[u8]) -> Option<Vec<u8>> {
    let (reply, answer) = channel();
    worker().send((batch.to_vec(), reply)).ok()?;
-   match answer.recv_timeout(TIMEOUT) {
-      Ok(rewritten) => rewritten,
-      Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
-   }
+   answer.recv_timeout(TIMEOUT).unwrap_or_default()
 }
 
 #[cfg(test)]

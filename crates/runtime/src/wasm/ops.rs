@@ -117,10 +117,7 @@ fn op_json(op: &Op) -> Json {
       Op::Children { id, ids } => tagged("children", json!([id, ids])),
       Op::Delete { ids } => tagged("delete", json!(ids)),
       Op::Root { id } => tagged("root", json!(id)),
-      Op::Focus { id } => tagged("focus", match id {
-         Some(id) => json!(id),
-         None => Json::Null,
-      }),
+      Op::Focus { id } => tagged("focus", id.map_or(Json::Null, |id| json!(id))),
       Op::ScrollTo { id, value } => tagged("scrollTo", json!([id, value_json(value)])),
       Op::RequestFrame => tagged("requestFrame", Json::Null),
       Op::Motion { words } => tagged("motion", json!(words)),
