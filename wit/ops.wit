@@ -6,9 +6,18 @@ interface ops {
    /// exports the handler.
    require-grant: func();
 
-   /// Swaps every colour whose low 24 bits match `from-rgb`, keeping alpha,
-   /// and returns the rewritten batch. Only colour props are touched.
-   recolor: func(batch: list<u8>, from-rgb: u32, to-rgb: u32) -> result<list<u8>, string>;
+   /// One UI-op batch as a JSON array of op objects. Each value is an
+   /// externally tagged object (`{"i32": 123}`, `{"arr": [...]}`), and op
+   /// cases are `create`, `update`, `children`, `delete`, `root`, `focus`,
+   /// `scrollTo`, `requestFrame`, `motion` and `childEdits`. Prop keys are
+   /// numbers from `prop-key`.
+   decode: func(batch: list<u8>) -> result<string, string>;
+
+   /// Encodes a JSON array in [`decode`]'s format back into a UI-op batch.
+   encode: func(json: string) -> result<list<u8>, string>;
+
+   /// The prop table's key for a name, or none on builds that lack it.
+   prop-key: func(name: string) -> option<u16>;
 }
 
 interface ops-handler {

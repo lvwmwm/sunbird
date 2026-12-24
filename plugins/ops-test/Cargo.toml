@@ -8,4 +8,5 @@ publish.workspace = true
 crate-type = [ "cdylib" ]
 
 [dependencies]
+serde_json  = { workspace = true }
 sunbird-sdk = { workspace = true }
