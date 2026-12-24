@@ -2,10 +2,12 @@
 //! mobile bridge, so an ops plugin can transform a batch without shipping one.
 
 use phoenix_ui_mobile::{
-   ColorMap,
    decode,
    encode,
-   recolor,
+   recolor::{
+      ColorMap,
+      recolor,
+   },
 };
 
 use crate::wasm::{
