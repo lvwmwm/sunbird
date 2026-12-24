@@ -13,6 +13,7 @@ futures      = { workspace = true }
 log          = { workspace = true }
 phoenix-hook = { workspace = true }
 phoenix-sigs = { workspace = true }
+phoenix-ui-mobile = { workspace = true }
 regress      = { workspace = true }
 rquickjs     = { workspace = true }
 rusqlite     = { optional = true, workspace = true }

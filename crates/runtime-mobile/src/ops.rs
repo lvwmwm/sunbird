@@ -51,7 +51,36 @@ fn serve(receiver: std::sync::mpsc::Receiver<Job>, rewrite: impl Fn(&[u8]) -> Op
 
 /// The rewrite itself: the plugins' answer, or none to keep the batch.
 fn rewrite(batch: &[u8]) -> Option<Vec<u8>> {
-   phoenix_runtime::wasm::rewrite_ops(batch)
+   let rewritten = phoenix_runtime::wasm::rewrite_ops(batch)?;
+   validate(batch, &rewritten)
+}
+
+/// The largest rewrite the host will apply, and the most it may grow a batch.
+const MAX_BYTES: usize = 8 << 20;
+const MAX_GROWTH: usize = 4096;
+
+/// Refuses rewrites that are empty, too large or not valid UI-op batches.
+fn validate(batch: &[u8], rewritten: &[u8]) -> Option<Vec<u8>> {
+   if rewritten.len() > MAX_BYTES
+      || rewritten.len() > batch.len().saturating_mul(2).saturating_add(MAX_GROWTH)
+   {
+      return None;
+   }
+   let ops = phoenix_ui_mobile::decode(rewritten).ok()?;
+   if ops.is_empty()
+      || ops.iter().any(|op| {
+         matches!(
+            op,
+            phoenix_ui_mobile::Op::Create {
+               kind: phoenix_ui_mobile::ViewKind::Other(_),
+               ..
+            }
+         )
+      })
+   {
+      return None;
+   }
+   Some(rewritten.to_vec())
 }
 
 /// `batch` as the worker rewrote it, or none when it changed nothing or took
@@ -95,5 +124,27 @@ mod tests {
       };
       assert_eq!(round_trip(slow, b"abc", Duration::from_millis(1)), None);
       assert_eq!(round_trip(|_| None, b"abc", Duration::from_secs(1)), None);
+   }
+
+   #[test]
+   fn a_rewrite_must_be_a_valid_batch() {
+      use phoenix_ui_mobile::{
+         Op,
+         ViewKind,
+         encode,
+      };
+
+      let batch = encode(&[Op::Root { id: 1 }]);
+      assert_eq!(super::validate(&batch, &batch), Some(batch.clone()));
+      assert_eq!(super::validate(&batch, &[]), None);
+      assert_eq!(super::validate(&batch, &[9, 1]), None);
+      assert_eq!(super::validate(&batch, &encode(&[])), None);
+      let bogus = encode(&[Op::Create {
+         id:    1,
+         kind:  ViewKind::Other("bogus".into()),
+         props: vec![],
+      }]);
+      assert_eq!(super::validate(&batch, &bogus), None);
+      assert_eq!(super::validate(&batch, &vec![1; super::MAX_BYTES + 1]), None);
    }
 }

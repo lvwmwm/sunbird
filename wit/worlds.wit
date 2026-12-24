@@ -83,6 +83,7 @@ world plugin {
    include with-http;
    include with-files;
    include with-messages;
+   include with-ops;
    include with-native;
    include with-gateway-send;
    include with-global-shortcuts;

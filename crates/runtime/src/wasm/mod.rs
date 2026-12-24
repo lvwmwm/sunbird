@@ -24,6 +24,7 @@ pub mod entities;
 mod files;
 pub mod imports;
 pub mod json;
+pub mod ops;
 pub mod pages;
 pub mod picks;
 pub mod regex;

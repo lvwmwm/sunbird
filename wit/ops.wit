@@ -5,6 +5,10 @@ interface ops {
    /// Keeps the grant in the component's imports for a plugin that only
    /// exports the handler.
    require-grant: func();
+
+   /// Swaps every colour whose low 24 bits match `from-rgb`, keeping alpha,
+   /// and returns the rewritten batch. Only colour props are touched.
+   recolor: func(batch: list<u8>, from-rgb: u32, to-rgb: u32) -> result<list<u8>, string>;
 }
 
 interface ops-handler {
