@@ -482,7 +482,10 @@ impl Permissions {
             declared.contains(&permission)
                || (!matches!(
                   permission,
-                  Permission::Native | Permission::GlobalShortcuts | Permission::Files
+                  Permission::Native
+                     | Permission::GlobalShortcuts
+                     | Permission::Files
+                     | Permission::Ops
                ) && declared.contains(&Permission::Hooks))
          },
       }
