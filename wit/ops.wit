@@ -6,15 +6,37 @@ interface ops {
    /// exports the handler.
    require-grant: func();
 
-   /// One UI-op batch as a JSON array of op objects. Each value is an
-   /// externally tagged object (`{"i32": 123}`, `{"arr": [...]}`), and op
-   /// cases are `create`, `update`, `children`, `delete`, `root`, `focus`,
-   /// `scrollTo`, `requestFrame`, `motion` and `childEdits`. Prop keys are
-   /// numbers from `prop-key`.
-   decode: func(batch: list<u8>) -> result<string, string>;
+   record child-edit {
+      keep: s32,
+      del:  s32,
+      ins:  list<s32>,
+   }
 
-   /// Encodes a JSON array in [`decode`]'s format back into a UI-op batch.
-   encode: func(json: string) -> result<list<u8>, string>;
+   /// One prop key and its tagged wire value, encoded as the host's wire bytes.
+   record prop {
+      key:   u16,
+      value: list<u8>,
+   }
+
+   variant op {
+      create(s32, string, list<prop>),
+      update(s32, list<prop>),
+      children(s32, list<s32>),
+      delete(list<s32>),
+      root(s32),
+      focus(option<s32>),
+      scroll-to(s32, list<u8>),
+      request-frame,
+      motion(list<s32>),
+      child-edits(s32, list<child-edit>),
+   }
+
+   /// Decodes one UI-op batch, version byte included, into ops whose prop
+   /// values are raw tagged wire values. Unknown keys pass through untouched.
+   decode: func(batch: list<u8>) -> result<list<op>, string>;
+
+   /// Encodes ops in [`decode`]'s format back into a UI-op batch.
+   encode: func(ops: list<op>) -> result<list<u8>, string>;
 
    /// The prop table's key for a name, or none on builds that lack it.
    prop-key: func(name: string) -> option<u16>;

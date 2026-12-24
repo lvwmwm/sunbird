@@ -5,8 +5,8 @@
 //! handed to one worker thread and waited for, at most [`TIMEOUT`]: a slow or
 //! broken plugin loses its rewrite instead of hanging the client.
 //!
-//! The worker gets no host APIs, so it can never wait on the UI lock its
-//! caller holds.
+//! The worker runs a plugin's own store, so the plugin can use its declared
+//! grants to build its rewrite.
 
 use std::{
    sync::{
@@ -20,7 +20,7 @@ use std::{
 };
 
 /// How long one batch waits for its rewrite.
-pub const TIMEOUT: Duration = Duration::from_millis(2);
+pub const TIMEOUT: Duration = Duration::from_millis(8);
 
 /// Whether a plugin rewriting pass is loaded.
 pub fn enabled() -> bool {

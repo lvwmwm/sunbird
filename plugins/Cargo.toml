@@ -94,7 +94,6 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-serde_json  = "1"
 sunbird-sdk = { path = "../crates/sdk" }
 
 [profile.release]
