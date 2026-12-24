@@ -99,7 +99,7 @@ impl Plugin for OpsTest {
       if !changed {
          return None;
       }
-      match encode(ops) {
+      match encode(&ops) {
          Ok(rewritten) => {
             write(Level::Info, &format!("ops-test: recoloured a batch of {} bytes", batch.len()));
             Some(rewritten)
