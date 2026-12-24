@@ -117,7 +117,7 @@ impl Plugin for OpsTest {
       let Ok(json) = serde_json::to_string(&ops) else {
          return None;
       };
-      match encode(json) {
+      match encode(&json) {
          Ok(rewritten) => {
             write(Level::Info, &format!("ops-test: recoloured a batch of {} bytes", batch.len()));
             Some(rewritten)
