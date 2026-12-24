@@ -47,7 +47,7 @@ impl ops::Host for Guest {
          .ok_or_else(|| "encoded batch too large".to_owned())
    }
 
-   fn prop_key(&mut self, name: &str) -> Option<u16> {
+   fn prop_key(&mut self, name: String) -> Option<u16> {
       PROPS
          .iter()
          .position(|prop| *prop == name)
