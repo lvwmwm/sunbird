@@ -61,3 +61,8 @@ jobs:
           name: libphoenix-ios
           path: target/aarch64-apple-ios/release/libphoenix.dylib
           if-no-files-found: error
+
+  probe:
+    runs-on: macos-15
+    steps:
+      - run: echo ok
