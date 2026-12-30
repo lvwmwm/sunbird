@@ -1,0 +1,59 @@
+name: ios-rootless-tweak
+# Builds the iOS loader dylib and packages it as a rootless tweak whose stub
+# loads the dylib from Discord's data container, so in-app updates work on
+# jailbroken iOS.
+on:
+  push:
+    branches:
+      - ios-rootless-tweak
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ios-rootless-tweak-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tweak:
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-apple-ios
+          components: clippy
+      - name: Build loader
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: 16.0
+        run: |
+          export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          cargo clippy --locked --release --target aarch64-apple-ios -p phoenix-loader
+          cargo build --locked --release --target aarch64-apple-ios -p phoenix-loader
+          brew install ldid
+          ldid -S target/aarch64-apple-ios/release/libphoenix.dylib
+      - name: Build stub
+        run: |
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib \
+            -miphoneos-version-min=16.0 -isysroot "$sdk" \
+            -o Sunbird.dylib .github/ios-rootless/stub.c
+          ldid -S Sunbird.dylib
+      - name: Bundle plugins
+        run: python3 .github/ios-rootless/bundle.py libplm.plugins.so
+      - name: Package deb
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          version="${version}+g$(git rev-parse --short HEAD)"
+          python3 .github/ios-rootless/package.py "$version" \
+            Sunbird.dylib .github/ios-rootless/Sunbird.plist \
+            target/aarch64-apple-ios/release/libphoenix.dylib \
+            libplm.plugins.so "tools.sunbird.ios_${version}_iphoneos-arm64.deb"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sunbird-ios-rootless-tweak
+          path: |
+            tools.sunbird.ios_*_iphoneos-arm64.deb
+            Sunbird.dylib
+            target/aarch64-apple-ios/release/libphoenix.dylib
+          if-no-files-found: error

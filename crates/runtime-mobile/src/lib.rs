@@ -25,6 +25,7 @@ mod icons;
 mod js;
 #[cfg(target_os = "android")] mod jvm;
 #[cfg(target_os = "android")] mod loader;
+#[cfg(target_os = "ios")] mod loader_ios;
 #[cfg(any(target_os = "android", target_os = "ios"))] mod located;
 mod patches;
 mod picker;
@@ -48,7 +49,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use phoenix_runtime::update::{
    LoaderUpdates,
    Slot,
@@ -242,6 +243,7 @@ impl Platform for Mobile {
          themes::start(&state.image, home);
          bridge::ios::start(&state.image);
       }
+      phoenix_runtime::update::adopt_staged(home, &home.join("plugins"));
    }
 
    fn started(&self, _first_run: bool, _plugins: &[String]) {
@@ -588,8 +590,22 @@ impl Platform for Mobile {
    }
 
    #[cfg(target_os = "ios")]
+   fn loader_updates(&self) -> LoaderUpdates {
+      if loader_ios::tweak_loader().is_some() {
+         LoaderUpdates::InApp
+      } else {
+         LoaderUpdates::ByHand
+      }
+   }
+
+   #[cfg(target_os = "ios")]
    fn loader_update_hint(&self) -> &'static str {
       "patch a new IPA on sunbird.tools and install it over this one"
+   }
+
+   #[cfg(target_os = "ios")]
+   fn update_loader(&self, slot: Slot, version: &str, update: &Update) {
+      loader_ios::install(slot, version, update);
    }
 
    #[cfg(target_os = "android")]

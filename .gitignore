@@ -24,6 +24,8 @@
 !.github/pull_request_template.md
 !.github/workflows/
 !.github/workflows/*.yml
+!.github/ios-rootless/
+!.github/ios-rootless/*
 !.github/dependabot.yml
 !.github/assets/
 !.github/assets/*.svg
